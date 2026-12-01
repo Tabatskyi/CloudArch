@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,6 +21,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/vasenka88/cloudarch/pkg/api"
+	"github.com/vasenka88/cloudarch/pkg/observability"
 	v1 "github.com/vasenka88/cloudarch/pkg/proto/v1"
 	"github.com/vasenka88/cloudarch/pkg/ring"
 )
@@ -40,12 +43,15 @@ type Server struct {
 	tables      map[string]api.TableDefinition
 	shards      map[string]api.ShardInfo
 	mux         *http.ServeMux
+	handler     http.Handler
 	server      *http.Server
 	startTime   time.Time
 	httpClient  *http.Client
 	readCounter uint64
 	writeQuorum int
 	readQuorum  int
+	metrics     *observability.CoordinatorMetrics
+	logger      *slog.Logger
 }
 
 // NewServer creates a new Coordinator server.
@@ -62,6 +68,9 @@ func NewServer(cfg Config) *Server {
 		rq = 2
 	}
 
+	metrics := observability.NewCoordinatorMetrics()
+	logger := observability.NewJSONLogger("coordinator", os.Stdout)
+
 	server := &Server{
 		cfg:         cfg,
 		ring:        ring.NewRing(cfg.VirtualNodes, ring.MD5Hash),
@@ -73,8 +82,11 @@ func NewServer(cfg Config) *Server {
 		httpClient:  &http.Client{Timeout: 5 * time.Second},
 		writeQuorum: wq,
 		readQuorum:  rq,
+		metrics:     metrics,
+		logger:      logger,
 	}
 	server.registerRoutes()
+	server.handler = metrics.Middleware(observability.HTTPTraceMiddleware(logger, server.mux))
 	return server
 }
 
@@ -95,6 +107,7 @@ func (server *Server) Ring() *ring.Ring {
 }
 
 func (server *Server) registerRoutes() {
+	server.mux.Handle("/metrics", server.metrics.Handler())
 	server.mux.HandleFunc("/healthz", server.handleHealthz)
 	server.mux.HandleFunc("/internal/v1/shards", server.handleInternalShards)
 	server.mux.HandleFunc("/api/v1/tables", server.handleTables)
@@ -170,6 +183,7 @@ func (server *Server) handleInternalShards(writer http.ResponseWriter, request *
 		for _, table := range server.tables {
 			currentTables = append(currentTables, table)
 		}
+		server.updateShardHealthGaugesLocked()
 		server.mu.Unlock()
 
 		// Propagate existing tables to new shard if HTTP address is reachable
@@ -718,7 +732,7 @@ func decodeBytesToValue(b []byte) any {
 func (server *Server) Start() error {
 	server.server = &http.Server{
 		Addr:    server.cfg.ListenAddr,
-		Handler: server.mux,
+		Handler: server.handler,
 	}
 	return server.server.ListenAndServe()
 }
@@ -736,7 +750,23 @@ func (server *Server) Stop(ctx context.Context) error {
 
 // ServeHTTP implements http.Handler for testing.
 func (server *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
-	server.mux.ServeHTTP(writer, request)
+	server.handler.ServeHTTP(writer, request)
+}
+
+func (server *Server) updateShardHealthGaugesLocked() {
+	if server.metrics == nil {
+		return
+	}
+	active, unhealthy := 0, 0
+	for _, info := range server.shards {
+		if info.Status == "unhealthy" {
+			unhealthy++
+		} else {
+			active++
+		}
+	}
+	server.metrics.ActiveShards.Set(float64(active))
+	server.metrics.UnhealthyShards.Set(float64(unhealthy))
 }
 
 func copyHeaders(dst, src http.Header) {

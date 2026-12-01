@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
 
+	"github.com/vasenka88/cloudarch/pkg/observability"
 	v1 "github.com/vasenka88/cloudarch/pkg/proto/v1"
 )
 
@@ -62,6 +63,8 @@ func (p *GRPCPool) GetClientConn(targetAddr string) (*grpc.ClientConn, error) {
 
 	opts := []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithUnaryInterceptor(observability.GRPCUnaryClientInterceptor()),
+		grpc.WithStreamInterceptor(observability.GRPCStreamClientInterceptor()),
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{
 			Time:                15 * time.Second,
 			Timeout:             3 * time.Second,

@@ -46,6 +46,32 @@ type ReplicaGroup struct {
 	Leader  *ReplicaMember
 }
 
+// HealthyMembers returns all replica members in the group that are not marked unhealthy,
+// sorted deterministically by ReplicaID.
+func (g *ReplicaGroup) HealthyMembers() []*ReplicaMember {
+	if g == nil {
+		return nil
+	}
+	res := make([]*ReplicaMember, 0, len(g.Members))
+	for _, m := range g.Members {
+		if m != nil && m.Status != "unhealthy" {
+			res = append(res, m)
+		}
+	}
+	sort.Slice(res, func(i, j int) bool {
+		return res[i].ReplicaID < res[j].ReplicaID
+	})
+	return res
+}
+
+// HealthyLeader returns the group's leader if it is healthy, or nil otherwise.
+func (g *ReplicaGroup) HealthyLeader() *ReplicaMember {
+	if g == nil || g.Leader == nil || g.Leader.Status == "unhealthy" {
+		return nil
+	}
+	return g.Leader
+}
+
 // Ring manages consistent hashing of keys across replica groups using virtual nodes.
 type Ring struct {
 	mutex        sync.RWMutex
@@ -108,7 +134,7 @@ func (ring *Ring) AddReplica(shardID, replicaID, role, grpcAddr, httpAddr string
 		Role:         role,
 		GRPCAddress:  grpcAddr,
 		HTTPAddress:  httpAddr,
-		Status:       "healthy",
+		Status:       "active",
 		RegisteredAt: time.Now(),
 	}
 
@@ -117,6 +143,27 @@ func (ring *Ring) AddReplica(shardID, replicaID, role, grpcAddr, httpAddr string
 		group.Leader = member
 		ring.nodeAddress[shardID] = grpcAddr
 	}
+}
+
+// SetMemberStatus updates the health status ("active" or "unhealthy") of a replica member.
+// Returns true if the member was found and its status changed.
+func (ring *Ring) SetMemberStatus(shardID, replicaID, status string) bool {
+	ring.mutex.Lock()
+	defer ring.mutex.Unlock()
+
+	group, exists := ring.groups[shardID]
+	if !exists {
+		return false
+	}
+	member, ok := group.Members[replicaID]
+	if !ok {
+		return false
+	}
+	if member.Status == status {
+		return false
+	}
+	member.Status = status
+	return true
 }
 
 func (ring *Ring) addTokensLocked(shardID string) {
@@ -199,7 +246,20 @@ func (ring *Ring) GetReplicaGroup(key string) (*ReplicaGroup, error) {
 		}, nil
 	}
 
-	return group, nil
+	membersCopy := make(map[string]*ReplicaMember, len(group.Members))
+	var leaderCopy *ReplicaMember
+	for k, m := range group.Members {
+		cp := *m
+		membersCopy[k] = &cp
+		if group.Leader != nil && group.Leader.ReplicaID == m.ReplicaID {
+			leaderCopy = &cp
+		}
+	}
+	return &ReplicaGroup{
+		GroupID: group.GroupID,
+		Members: membersCopy,
+		Leader:  leaderCopy,
+	}, nil
 }
 
 // GetNode resolves the primary shard ID and address for a partition key.

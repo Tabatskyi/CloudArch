@@ -203,3 +203,49 @@ func TestReplicaGroupRouting(t *testing.T) {
 		t.Errorf("expected leader addr %s, got %s", group.Leader.GRPCAddress, addr)
 	}
 }
+
+func TestSetMemberStatus_ExcludesUnhealthy(t *testing.T) {
+	r := NewRing(100, nil)
+	r.AddReplica("shard-1", "rep-leader", "leader", "10.0.10.1:9091", "10.0.10.1:8081")
+	r.AddReplica("shard-1", "rep-f1", "follower", "10.0.10.2:9091", "10.0.10.2:8081")
+	r.AddReplica("shard-1", "rep-f2", "follower", "10.0.10.3:9091", "10.0.10.3:8081")
+
+	grp, err := r.GetReplicaGroup("user-123")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(grp.HealthyMembers()) != 3 {
+		t.Fatalf("expected 3 healthy members, got %d", len(grp.HealthyMembers()))
+	}
+	if grp.HealthyLeader() == nil {
+		t.Fatal("expected healthy leader")
+	}
+
+	// Mark follower unhealthy
+	if changed := r.SetMemberStatus("shard-1", "rep-f1", "unhealthy"); !changed {
+		t.Fatal("expected status change to return true")
+	}
+	grp, _ = r.GetReplicaGroup("user-123")
+	if len(grp.HealthyMembers()) != 2 {
+		t.Fatalf("expected 2 healthy members after marking rep-f1 unhealthy, got %d", len(grp.HealthyMembers()))
+	}
+	// Ring topology preserved: all 3 still in Members
+	if len(grp.Members) != 3 {
+		t.Fatalf("expected 3 total members preserved, got %d", len(grp.Members))
+	}
+
+	// Mark leader unhealthy -> HealthyLeader() returns nil
+	r.SetMemberStatus("shard-1", "rep-leader", "unhealthy")
+	grp, _ = r.GetReplicaGroup("user-123")
+	if grp.HealthyLeader() != nil {
+		t.Fatal("expected HealthyLeader() to be nil when leader is unhealthy")
+	}
+
+	// Restore both to active
+	r.SetMemberStatus("shard-1", "rep-f1", "active")
+	r.SetMemberStatus("shard-1", "rep-leader", "active")
+	grp, _ = r.GetReplicaGroup("user-123")
+	if len(grp.HealthyMembers()) != 3 || grp.HealthyLeader() == nil {
+		t.Fatal("expected all 3 members and leader restored to active")
+	}
+}

@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -25,6 +27,7 @@ type ReplicationClient struct {
 	engine        *storage.Engine
 	wal           *storage.WAL
 	appliedOffset uint64
+	lagBits       atomic.Uint64
 	conn          *grpc.ClientConn
 	client        v1.ReplicationServiceClient
 	stopped       bool
@@ -211,13 +214,25 @@ func (rc *ReplicationClient) applyEntry(entry *v1.LogEntry) error {
 		}
 	}
 
-	// 3. Update applied watermark
+	// 3. Update applied watermark and lag
 	rc.appliedOffset = entry.Offset
+	if entry.Timestamp > 0 {
+		lag := time.Since(time.Unix(0, entry.Timestamp)).Seconds()
+		if lag < 0 {
+			lag = 0
+		}
+		rc.lagBits.Store(math.Float64bits(lag))
+	}
 	if rc.metaPath != "" {
 		_ = storage.WriteWatermark(rc.metaPath, entry.Offset)
 	}
 
 	return nil
+}
+
+// LagSeconds returns the most recently observed replication lag in seconds.
+func (rc *ReplicationClient) LagSeconds() float64 {
+	return math.Float64frombits(rc.lagBits.Load())
 }
 
 // Close disconnects the client and stops background workers.

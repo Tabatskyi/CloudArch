@@ -2,18 +2,18 @@
 
 ## 1. Mandatory ADRs & Dependencies
 
-- [ ] 1.1 Add Prometheus client dependency (`github.com/prometheus/client_golang`) to `go.mod` and verify `go mod tidy` succeeds cleanly
-- [ ] 1.2 Write Mandatory ADRs (`docs/adr/0011-metrics-and-slis.md`, `docs/adr/0012-slo-targets.md`, `docs/adr/0013-mcp-authorization-boundaries.md`) and verify each covers rationale, alternatives, and code mapping
+- [x] 1.1 Add Prometheus client dependency (`github.com/prometheus/client_golang`) to `go.mod` and verify `go mod tidy` succeeds cleanly
+- [x] 1.2 Write Mandatory ADRs (`docs/adr/0011-metrics-and-slis.md`, `docs/adr/0012-slo-targets.md`, `docs/adr/0013-mcp-authorization-boundaries.md`) and verify each covers rationale, alternatives, and code mapping
 
 ## 2. Observability & Distributed Trace Correlation
 
-- [ ] 2.1 Create `pkg/observability` with `slog` JSON logger, `X-Trace-ID` HTTP middleware, gRPC unary/stream metadata trace interceptors, and unit tests verifying `trace_id` propagation (`go test ./pkg/observability/...`)
-- [ ] 2.2 Add Prometheus metrics registry and `/metrics` handler to coordinator (`kv_http_request_duration_seconds`, `kv_http_requests_total`, `kv_http_errors_total`, `kv_cluster_shards_active`, `kv_cluster_shards_unhealthy`) and verify `go test ./pkg/coordinator/...` passes
-- [ ] 2.3 Add Prometheus metrics registry and `/metrics` handler to storage shards (`kv_shard_request_duration_seconds`, `kv_shard_requests_total`, `kv_shard_replication_lag_offsets`, `kv_shard_replication_lag_seconds`, `kv_shard_keys_total`) and verify `go test ./pkg/shard/...` passes
+- [x] 2.1 Create `pkg/observability` with `slog` JSON logger, `X-Trace-ID` HTTP middleware, gRPC unary/stream metadata trace interceptors, and unit tests verifying `trace_id` propagation (`go test ./pkg/observability/...`)
+- [x] 2.2 Add Prometheus metrics registry and `/metrics` handler to coordinator (`kv_http_request_duration_seconds`, `kv_http_requests_total`, `kv_http_errors_total`, `kv_cluster_shards_active`, `kv_cluster_shards_unhealthy`) and verify `go test ./pkg/coordinator/...` passes
+- [x] 2.3 Add Prometheus metrics registry and `/metrics` handler to storage shards (`kv_shard_request_duration_seconds`, `kv_shard_requests_total`, `kv_shard_replication_lag_offsets`, `kv_shard_replication_lag_seconds`, `kv_shard_keys_total`) and verify `go test ./pkg/shard/...` passes
 
 ## 3. Node Failure Detection & Recovery
 
-- [ ] 3.1 Extend `pkg/ring` and `pkg/api` shard metadata to track `Status` (`active` / `unhealthy`) and exclude `unhealthy` members from routing while preserving ring topology; verify with `go test ./pkg/ring/...`
+- [x] 3.1 Extend `pkg/ring` and `pkg/api` shard metadata to track `Status` (`active` / `unhealthy`) and exclude `unhealthy` members from routing while preserving ring topology; verify with `go test ./pkg/ring/...`
 - [ ] 3.2 Implement coordinator background `/healthz` prober (5s interval, 3 consecutive failures -> `unhealthy`, automatic recovery on 200 OK) updating Prometheus shard health gauges; verify with unit/integration tests in `pkg/coordinator`
 
 ## 4. LWW Conflict Resolution & Quorum Read-Repair

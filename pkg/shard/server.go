@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -15,8 +17,10 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
 
 	"github.com/vasenka88/cloudarch/pkg/api"
+	"github.com/vasenka88/cloudarch/pkg/observability"
 	v1 "github.com/vasenka88/cloudarch/pkg/proto/v1"
 	"github.com/vasenka88/cloudarch/pkg/storage"
 )
@@ -51,8 +55,11 @@ type Server struct {
 	grpcServer   *grpc.Server
 	grpcListener net.Listener
 	mux          *http.ServeMux
+	handler      http.Handler
 	server       *http.Server
 	startTime    time.Time
+	metrics      *observability.ShardMetrics
+	logger       *slog.Logger
 }
 
 // NewServer creates a new shard HTTP server instance.
@@ -85,13 +92,18 @@ func NewServer(cfg Config) *Server {
 	log.Printf("[shard:%s/replica:%s] role: %s, gRPC: %s, HTTP: %s", cfg.ShardID, cfg.ReplicaID, cfg.Role, cfg.GRPCAdvertiseAddr, cfg.AdvertiseAddr)
 
 	engine := storage.NewEngine(cfg.DataDir)
+	metrics := observability.NewShardMetrics(cfg.ShardID, cfg.ReplicaID, cfg.Role)
+	logger := observability.NewJSONLogger("shard:"+cfg.ReplicaID, os.Stdout)
 	server := &Server{
 		cfg:       cfg,
 		engine:    engine,
 		mux:       http.NewServeMux(),
 		startTime: time.Now(),
+		metrics:   metrics,
+		logger:    logger,
 	}
 	server.registerRoutes()
+	server.handler = observability.HTTPTraceMiddleware(logger, server.mux)
 	return server
 }
 
@@ -106,9 +118,32 @@ func (server *Server) Engine() *storage.Engine {
 }
 
 func (server *Server) registerRoutes() {
+	server.mux.Handle("/metrics", server.handleMetrics())
 	server.mux.HandleFunc("/healthz", server.handleHealthz)
 	server.mux.HandleFunc("/api/v1/tables", server.handleTables)
 	server.mux.HandleFunc("/api/v1/tables/", server.handleTableRoutes)
+}
+
+func (server *Server) handleMetrics() http.Handler {
+	promHandler := server.metrics.Handler()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if server.engine != nil {
+			server.metrics.KeysTotal.Set(float64(server.engine.TotalRecords()))
+		}
+		if server.replClient != nil {
+			server.metrics.ReplicationLagSeconds.Set(server.replClient.LagSeconds())
+			if server.wal != nil {
+				walOffset := server.wal.LastOffset()
+				applied := server.replClient.LastAppliedOffset()
+				var lag uint64
+				if walOffset > applied {
+					lag = walOffset - applied
+				}
+				server.metrics.ReplicationLagOffsets.Set(float64(lag))
+			}
+		}
+		promHandler.ServeHTTP(w, r)
+	})
 }
 
 func (server *Server) handleHealthz(writer http.ResponseWriter, request *http.Request) {
@@ -406,7 +441,7 @@ func (server *Server) StartBootstrapLoop(ctx context.Context) {
 func (server *Server) Start() error {
 	server.server = &http.Server{
 		Addr:    server.cfg.ListenAddr,
-		Handler: server.mux,
+		Handler: server.handler,
 	}
 	return server.server.ListenAndServe()
 }
@@ -447,7 +482,13 @@ func (server *Server) StartGRPC() error {
 	server.grpcListener = lis
 	server.cfg.GRPCAdvertiseAddr = lis.Addr().String()
 
-	server.grpcServer = grpc.NewServer()
+	server.grpcServer = grpc.NewServer(
+		grpc.ChainUnaryInterceptor(
+			observability.GRPCUnaryServerInterceptor(server.logger),
+			server.grpcMetricsInterceptor(),
+		),
+		grpc.StreamInterceptor(observability.GRPCStreamServerInterceptor(server.logger)),
+	)
 	var replicator WriteReplicator
 	if server.quorumCoord != nil {
 		replicator = server.quorumCoord
@@ -503,7 +544,21 @@ func (server *Server) Stop(ctx context.Context) error {
 
 // ServeHTTP implements http.Handler for testing.
 func (server *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	server.mux.ServeHTTP(w, r)
+	server.handler.ServeHTTP(w, r)
+}
+
+func (server *Server) grpcMetricsInterceptor() grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		start := time.Now()
+		resp, err := handler(ctx, req)
+		if server.metrics != nil {
+			dur := time.Since(start).Seconds()
+			code := status.Code(err).String()
+			server.metrics.RequestDuration.WithLabelValues(info.FullMethod, code).Observe(dur)
+			server.metrics.RequestsTotal.WithLabelValues(info.FullMethod, code).Inc()
+		}
+		return resp, err
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, data interface{}) {
