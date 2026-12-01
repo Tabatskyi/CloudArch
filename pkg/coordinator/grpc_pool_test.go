@@ -100,13 +100,22 @@ func (m *mockShardService) PutRecord(ctx context.Context, req *v1.PutRecordReque
 		m.records = make(map[string]*v1.RecordResponse)
 	}
 	key := fmt.Sprintf("%s/%s/%s", req.Table, req.PartitionKey, req.SortKey)
+	ver := uint64(m.putCalled)
+	if req.Version > 0 {
+		ver = req.Version
+	}
+	ts := time.Now().UnixNano()
+	if req.Timestamp > 0 {
+		ts = req.Timestamp
+	}
 	res := &v1.RecordResponse{
 		Table:        req.Table,
 		PartitionKey: req.PartitionKey,
 		SortKey:      req.SortKey,
 		Value:        req.Value,
-		Version:      uint64(m.putCalled),
-		Timestamp:    time.Now().UnixNano(),
+		Version:      ver,
+		Timestamp:    ts,
+		NodeId:       req.NodeId,
 		IsTombstone:  false,
 	}
 	m.records[key] = res

@@ -31,6 +31,9 @@ func main() {
 	}
 
 	server := coordinator.NewServer(cfg)
+	probeCtx, probeCancel := context.WithCancel(context.Background())
+	defer probeCancel()
+	server.StartHealthProber(probeCtx)
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)

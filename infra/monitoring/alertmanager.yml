@@ -1,0 +1,15 @@
+global:
+  resolve_timeout: 1m
+
+route:
+  group_by: ["alertname", "shard_id"]
+  group_wait: 10s
+  group_interval: 30s
+  repeat_interval: 5m
+  receiver: default-log
+
+receivers:
+  - name: default-log
+    webhook_configs:
+      - url: "http://host.docker.internal:9099/alerts"
+        send_resolved: true

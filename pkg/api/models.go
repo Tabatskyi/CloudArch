@@ -18,6 +18,7 @@ type Record struct {
 	Value        any    `json:"value"`
 	Version      uint64 `json:"version,omitempty"`
 	Timestamp    int64  `json:"timestamp,omitempty"`
+	NodeID       string `json:"nodeId,omitempty"`
 	IsTombstone  bool   `json:"isTombstone,omitempty"`
 }
 

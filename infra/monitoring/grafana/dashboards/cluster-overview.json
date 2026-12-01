@@ -1,0 +1,76 @@
+{
+  "title": "CloudArch KV Store — Cluster Overview",
+  "uid": "cloudarch-kv-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "time": { "from": "now-15m", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Active Shard Replicas",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "targets": [{ "expr": "kv_cluster_shards_active", "legendFormat": "Active" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Unhealthy Shard Replicas",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "targets": [{ "expr": "kv_cluster_shards_unhealthy", "legendFormat": "Unhealthy" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Coordinator Throughput (req/s)",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "targets": [{ "expr": "sum(rate(kv_http_requests_total[1m]))", "legendFormat": "RPS" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "HTTP Error Rate (5xx/4xx %)",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "targets": [{ "expr": "100 * sum(rate(kv_http_errors_total[1m])) / clamp_min(sum(rate(kv_http_requests_total[1m])), 1)", "legendFormat": "Error %" }]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Coordinator Request Latency (p50 / p95 / p99)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum(rate(kv_http_request_duration_seconds_bucket[1m])) by (le))", "legendFormat": "p50" },
+        { "expr": "histogram_quantile(0.95, sum(rate(kv_http_request_duration_seconds_bucket[1m])) by (le))", "legendFormat": "p95" },
+        { "expr": "histogram_quantile(0.99, sum(rate(kv_http_request_duration_seconds_bucket[1m])) by (le))", "legendFormat": "p99 (SLO <= 50ms)" }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Follower Replication Lag (seconds)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "targets": [
+        { "expr": "kv_shard_replication_lag_seconds", "legendFormat": "{{shard_id}}/{{replica_id}}" }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "bargauge",
+      "title": "Shard Key Distribution",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "targets": [
+        { "expr": "kv_shard_keys_total", "legendFormat": "{{shard_id}}/{{replica_id}}" }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Follower Replication Lag (WAL offsets)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "targets": [
+        { "expr": "kv_shard_replication_lag_offsets", "legendFormat": "{{shard_id}}/{{replica_id}}" }
+      ]
+    }
+  ]
+}

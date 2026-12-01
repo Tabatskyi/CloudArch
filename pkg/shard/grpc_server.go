@@ -63,6 +63,7 @@ func (s *ShardGRPCServer) GetRecord(ctx context.Context, req *v1.GetRecordReques
 		Version:      rec.Version,
 		Timestamp:    rec.Timestamp,
 		IsTombstone:  rec.IsTombstone,
+		NodeId:       rec.NodeID,
 	}, nil
 }
 
@@ -72,8 +73,8 @@ func (s *ShardGRPCServer) PutRecord(ctx context.Context, req *v1.PutRecordReques
 		return nil, status.Error(codes.InvalidArgument, "table and partition_key are required")
 	}
 
-	// If quorum replication is active, route through replicator
-	if s.replicator != nil {
+	// If quorum replication is active and this is not a read-repair write, route through replicator
+	if s.replicator != nil && !req.IsRepair {
 		version, ts, err := s.replicator.ReplicateWrite(ctx, "PUT", req.Table, req.PartitionKey, req.SortKey, req.Value)
 		if err != nil {
 			return nil, toGRPCError(err)
@@ -86,14 +87,18 @@ func (s *ShardGRPCServer) PutRecord(ctx context.Context, req *v1.PutRecordReques
 			Version:      version,
 			Timestamp:    ts,
 			IsTombstone:  false,
+			NodeId:       req.NodeId,
 		}, nil
 	}
 
-	// Otherwise execute directly on local storage engine
+	// Otherwise execute directly on local storage engine (with LWW guard if metadata provided)
 	rec := api.Record{
 		PartitionKey: req.PartitionKey,
 		SortKey:      req.SortKey,
 		Value:        parseRecordValue(req.Value),
+		Version:      req.Version,
+		Timestamp:    req.Timestamp,
+		NodeID:       req.NodeId,
 	}
 	if err := s.engine.PutRecord(req.Table, rec); err != nil {
 		return nil, toGRPCError(err)
@@ -112,6 +117,7 @@ func (s *ShardGRPCServer) PutRecord(ctx context.Context, req *v1.PutRecordReques
 		Version:      stored.Version,
 		Timestamp:    stored.Timestamp,
 		IsTombstone:  false,
+		NodeId:       stored.NodeID,
 	}, nil
 }
 
@@ -121,7 +127,7 @@ func (s *ShardGRPCServer) DeleteRecord(ctx context.Context, req *v1.DeleteRecord
 		return nil, status.Error(codes.InvalidArgument, "table and partition_key are required")
 	}
 
-	if s.replicator != nil {
+	if s.replicator != nil && !req.IsRepair {
 		version, ts, err := s.replicator.ReplicateWrite(ctx, "DELETE", req.Table, req.PartitionKey, req.SortKey, nil)
 		if err != nil {
 			return nil, toGRPCError(err)
@@ -133,7 +139,13 @@ func (s *ShardGRPCServer) DeleteRecord(ctx context.Context, req *v1.DeleteRecord
 		}, nil
 	}
 
-	if err := s.engine.DeleteRecord(req.Table, req.PartitionKey, req.SortKey); err != nil {
+	var err error
+	if req.IsRepair || req.Version > 0 || req.Timestamp > 0 {
+		err = s.engine.DeleteRecordWithLWW(req.Table, req.PartitionKey, req.SortKey, req.Version, req.Timestamp, req.NodeId)
+	} else {
+		err = s.engine.DeleteRecord(req.Table, req.PartitionKey, req.SortKey)
+	}
+	if err != nil {
 		return nil, toGRPCError(err)
 	}
 

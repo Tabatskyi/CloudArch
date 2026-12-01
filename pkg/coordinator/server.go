@@ -24,34 +24,39 @@ import (
 	"github.com/vasenka88/cloudarch/pkg/observability"
 	v1 "github.com/vasenka88/cloudarch/pkg/proto/v1"
 	"github.com/vasenka88/cloudarch/pkg/ring"
+	"github.com/vasenka88/cloudarch/pkg/storage"
 )
 
 // Config configures the coordinator.
 type Config struct {
-	ListenAddr   string
-	VirtualNodes int
-	WriteQuorum  int
-	ReadQuorum   int
+	ListenAddr       string
+	VirtualNodes     int
+	WriteQuorum      int
+	ReadQuorum       int
+	ProbeInterval    time.Duration
+	ProbeTimeout     time.Duration
+	FailureThreshold int
 }
 
 // Server is the HTTP server for the Coordinator node.
 type Server struct {
-	cfg         Config
-	ring        *ring.Ring
-	grpcPool    *GRPCPool
-	mu          sync.RWMutex
-	tables      map[string]api.TableDefinition
-	shards      map[string]api.ShardInfo
-	mux         *http.ServeMux
-	handler     http.Handler
-	server      *http.Server
-	startTime   time.Time
-	httpClient  *http.Client
-	readCounter uint64
-	writeQuorum int
-	readQuorum  int
-	metrics     *observability.CoordinatorMetrics
-	logger      *slog.Logger
+	cfg           Config
+	ring          *ring.Ring
+	grpcPool      *GRPCPool
+	mu            sync.RWMutex
+	tables        map[string]api.TableDefinition
+	shards        map[string]api.ShardInfo
+	probeFailures map[string]int
+	mux           *http.ServeMux
+	handler       http.Handler
+	server        *http.Server
+	startTime     time.Time
+	httpClient    *http.Client
+	readCounter   uint64
+	writeQuorum   int
+	readQuorum    int
+	metrics       *observability.CoordinatorMetrics
+	logger        *slog.Logger
 }
 
 // NewServer creates a new Coordinator server.
@@ -72,18 +77,19 @@ func NewServer(cfg Config) *Server {
 	logger := observability.NewJSONLogger("coordinator", os.Stdout)
 
 	server := &Server{
-		cfg:         cfg,
-		ring:        ring.NewRing(cfg.VirtualNodes, ring.MD5Hash),
-		grpcPool:    NewGRPCPool(),
-		tables:      make(map[string]api.TableDefinition),
-		shards:      make(map[string]api.ShardInfo),
-		mux:         http.NewServeMux(),
-		startTime:   time.Now(),
-		httpClient:  &http.Client{Timeout: 5 * time.Second},
-		writeQuorum: wq,
-		readQuorum:  rq,
-		metrics:     metrics,
-		logger:      logger,
+		cfg:           cfg,
+		ring:          ring.NewRing(cfg.VirtualNodes, ring.MD5Hash),
+		grpcPool:      NewGRPCPool(),
+		tables:        make(map[string]api.TableDefinition),
+		shards:        make(map[string]api.ShardInfo),
+		probeFailures: make(map[string]int),
+		mux:           http.NewServeMux(),
+		startTime:     time.Now(),
+		httpClient:    &http.Client{Timeout: 5 * time.Second},
+		writeQuorum:   wq,
+		readQuorum:    rq,
+		metrics:       metrics,
+		logger:        logger,
 	}
 	server.registerRoutes()
 	server.handler = metrics.Middleware(observability.HTTPTraceMiddleware(logger, server.mux))
@@ -168,6 +174,7 @@ func (server *Server) handleInternalShards(writer http.ResponseWriter, request *
 		server.ring.AddReplica(reg.ShardID, reg.ReplicaID, reg.Role, reg.GRPCAddress, reg.HTTPAddress)
 
 		shardKey := fmt.Sprintf("%s/%s", reg.ShardID, reg.ReplicaID)
+		server.probeFailures[shardKey] = 0
 		server.shards[shardKey] = api.ShardInfo{
 			ShardID:      reg.ShardID,
 			ReplicaID:    reg.ReplicaID,
@@ -175,7 +182,7 @@ func (server *Server) handleInternalShards(writer http.ResponseWriter, request *
 			GRPCAddress:  reg.GRPCAddress,
 			HTTPAddress:  reg.HTTPAddress,
 			Address:      reg.Address,
-			Status:       "healthy",
+			Status:       "active",
 			RegisteredAt: time.Now(),
 		}
 
@@ -359,19 +366,21 @@ func (server *Server) proxyRecords(writer http.ResponseWriter, request *http.Req
 		}
 
 		// 2. Availability Guard: verify active replicas >= W
-		if len(group.Members) < server.writeQuorum {
+		healthyMembers := group.HealthyMembers()
+		if len(healthyMembers) < server.writeQuorum {
 			writeError(writer, http.StatusServiceUnavailable, "write quorum unavailable: insufficient active replicas",
-				fmt.Sprintf("target replica group %s has %d replicas, requires W=%d", group.GroupID, len(group.Members), server.writeQuorum))
+				fmt.Sprintf("target replica group %s has %d healthy replicas, requires W=%d", group.GroupID, len(healthyMembers), server.writeQuorum))
 			return
 		}
 
-		if group.Leader == nil || group.Leader.GRPCAddress == "" {
+		leader := group.HealthyLeader()
+		if leader == nil || leader.GRPCAddress == "" {
 			writeError(writer, http.StatusServiceUnavailable, "write quorum unavailable: shard leader not found", "")
 			return
 		}
 
 		// 3. Dispatch write to leader via gRPC awaiting W=2 quorum
-		client, err := server.grpcPool.GetShardClient(group.Leader.GRPCAddress)
+		client, err := server.grpcPool.GetShardClient(leader.GRPCAddress)
 		if err != nil {
 			writeError(writer, http.StatusBadGateway, "failed to connect to shard leader", err.Error())
 			return
@@ -423,16 +432,18 @@ func (server *Server) proxyRecords(writer http.ResponseWriter, request *http.Req
 		}
 
 		// Guard: W availability
-		if len(group.Members) < server.writeQuorum {
+		healthyMembers := group.HealthyMembers()
+		if len(healthyMembers) < server.writeQuorum {
 			writeError(writer, http.StatusServiceUnavailable, "write quorum unavailable: insufficient active replicas", "")
 			return
 		}
-		if group.Leader == nil || group.Leader.GRPCAddress == "" {
+		leader := group.HealthyLeader()
+		if leader == nil || leader.GRPCAddress == "" {
 			writeError(writer, http.StatusServiceUnavailable, "write quorum unavailable: shard leader not found", "")
 			return
 		}
 
-		client, err := server.grpcPool.GetShardClient(group.Leader.GRPCAddress)
+		client, err := server.grpcPool.GetShardClient(leader.GRPCAddress)
 		if err != nil {
 			writeError(writer, http.StatusBadGateway, "failed to connect to shard leader", err.Error())
 			return
@@ -478,26 +489,24 @@ func (server *Server) proxyRecords(writer http.ResponseWriter, request *http.Req
 		}
 
 		// 1. Availability Guard: verify active replicas >= R
-		if len(group.Members) < server.readQuorum {
+		healthyMembers := group.HealthyMembers()
+		if len(healthyMembers) < server.readQuorum {
 			if request.Method == http.MethodHead {
 				writer.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
 			writeError(writer, http.StatusServiceUnavailable, "read quorum unavailable: insufficient active replicas",
-				fmt.Sprintf("target replica group %s has %d replicas, requires R=%d", group.GroupID, len(group.Members), server.readQuorum))
+				fmt.Sprintf("target replica group %s has %d healthy replicas, requires R=%d", group.GroupID, len(healthyMembers), server.readQuorum))
 			return
 		}
 
-		// 2. Balanced Read Load Distribution: Select R=2 distinct replicas in round-robin fashion
-		allMembers := make([]*ring.ReplicaMember, 0, len(group.Members))
-		for _, m := range group.Members {
+		// 2. Balanced Read Load Distribution: Select R=2 distinct healthy replicas in round-robin fashion
+		allMembers := make([]*ring.ReplicaMember, 0, len(healthyMembers))
+		for _, m := range healthyMembers {
 			if m.GRPCAddress != "" {
 				allMembers = append(allMembers, m)
 			}
 		}
-		sort.Slice(allMembers, func(i, j int) bool {
-			return allMembers[i].ReplicaID < allMembers[j].ReplicaID
-		})
 
 		if len(allMembers) < server.readQuorum {
 			writeError(writer, http.StatusServiceUnavailable, "read quorum unavailable: insufficient gRPC endpoints", "")
@@ -515,8 +524,10 @@ func (server *Server) proxyRecords(writer http.ResponseWriter, request *http.Req
 
 		// 3. Parallel gRPC Quorum Reads across R replicas
 		type readResult struct {
-			resp *v1.RecordResponse
-			err  error
+			member   *ring.ReplicaMember
+			resp     *v1.RecordResponse
+			err      error
+			notFound bool
 		}
 		resultChan := make(chan readResult, len(selected))
 		var wg sync.WaitGroup
@@ -527,7 +538,7 @@ func (server *Server) proxyRecords(writer http.ResponseWriter, request *http.Req
 				defer wg.Done()
 				c, dialErr := server.grpcPool.GetShardClient(m.GRPCAddress)
 				if dialErr != nil {
-					resultChan <- readResult{err: dialErr}
+					resultChan <- readResult{member: m, err: dialErr}
 					return
 				}
 				res, rErr := c.GetRecord(request.Context(), &v1.GetRecordRequest{
@@ -535,30 +546,43 @@ func (server *Server) proxyRecords(writer http.ResponseWriter, request *http.Req
 					PartitionKey: pk,
 					SortKey:      sk,
 				})
-				resultChan <- readResult{resp: res, err: rErr}
+				nf := false
+				if rErr != nil {
+					if st, ok := status.FromError(rErr); ok && st.Code() == codes.NotFound {
+						nf = true
+					}
+				}
+				resultChan <- readResult{member: m, resp: res, err: rErr, notFound: nf}
 			}(member)
 		}
 
 		wg.Wait()
 		close(resultChan)
 
-		// 4. Resolve highest record version to eliminate stale reads
+		// 4. Resolve LWW winner across R responses and collect stale replicas for read-repair
 		var newestRecord *v1.RecordResponse
+		var results []readResult
 		notFoundCount := 0
 		successCount := 0
 
 		for res := range resultChan {
+			results = append(results, res)
 			if res.err != nil {
-				st, ok := status.FromError(res.err)
-				if ok && st.Code() == codes.NotFound {
+				if res.notFound {
 					notFoundCount++
 				}
 				continue
 			}
 			if res.resp != nil {
 				successCount++
-				if newestRecord == nil || res.resp.Version > newestRecord.Version {
+				if newestRecord == nil {
 					newestRecord = res.resp
+				} else {
+					cand := storage.LWWStamp{Timestamp: res.resp.Timestamp, Version: res.resp.Version, NodeID: res.resp.NodeId}
+					curr := storage.LWWStamp{Timestamp: newestRecord.Timestamp, Version: newestRecord.Version, NodeID: newestRecord.NodeId}
+					if storage.CompareLWW(cand, curr) > 0 {
+						newestRecord = res.resp
+					}
 				}
 			}
 		}
@@ -571,6 +595,33 @@ func (server *Server) proxyRecords(writer http.ResponseWriter, request *http.Req
 			}
 			writeError(writer, http.StatusBadGateway, "all quorum read replicas unreachable", "")
 			return
+		}
+
+		// 5. Trigger asynchronous read-repair for any stale or missing replica in the quorum
+		winnerStamp := storage.LWWStamp{
+			Timestamp: newestRecord.Timestamp,
+			Version:   newestRecord.Version,
+			NodeID:    newestRecord.NodeId,
+		}
+		var staleMembers []*ring.ReplicaMember
+		for _, res := range results {
+			if res.notFound {
+				staleMembers = append(staleMembers, res.member)
+			} else if res.err == nil && res.resp != nil {
+				repStamp := storage.LWWStamp{
+					Timestamp: res.resp.Timestamp,
+					Version:   res.resp.Version,
+					NodeID:    res.resp.NodeId,
+				}
+				if storage.CompareLWW(repStamp, winnerStamp) < 0 {
+					staleMembers = append(staleMembers, res.member)
+				}
+			}
+		}
+		if len(staleMembers) > 0 {
+			traceID := observability.TraceIDFromContext(request.Context())
+			winnerCopy := newestRecord
+			go server.dispatchReadRepair(traceID, table, pk, sk, winnerCopy, staleMembers)
 		}
 
 		// If newest version is a tombstone, record is logically deleted
@@ -617,14 +668,15 @@ func (server *Server) proxyQuery(writer http.ResponseWriter, request *http.Reque
 		return
 	}
 
-	if len(group.Members) == 0 {
+	healthyMembers := group.HealthyMembers()
+	if len(healthyMembers) == 0 {
 		writeError(writer, http.StatusServiceUnavailable, "no active replicas in shard group", "")
 		return
 	}
 
-	// Pick a replica for query in round-robin fashion
-	allMembers := make([]*ring.ReplicaMember, 0, len(group.Members))
-	for _, m := range group.Members {
+	// Pick a healthy replica for query in round-robin fashion
+	allMembers := make([]*ring.ReplicaMember, 0, len(healthyMembers))
+	for _, m := range healthyMembers {
 		if m.GRPCAddress != "" {
 			allMembers = append(allMembers, m)
 		}
@@ -751,6 +803,43 @@ func (server *Server) Stop(ctx context.Context) error {
 // ServeHTTP implements http.Handler for testing.
 func (server *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	server.handler.ServeHTTP(writer, request)
+}
+
+func (server *Server) dispatchReadRepair(traceID, table, pk, sk string, winner *v1.RecordResponse, stale []*ring.ReplicaMember) {
+	ctx, cancel := context.WithTimeout(observability.ContextWithTraceID(context.Background(), traceID), 2*time.Second)
+	defer cancel()
+
+	for _, m := range stale {
+		if m == nil || m.GRPCAddress == "" {
+			continue
+		}
+		client, err := server.grpcPool.GetShardClient(m.GRPCAddress)
+		if err != nil {
+			continue
+		}
+		if winner.IsTombstone {
+			_, _ = client.DeleteRecord(ctx, &v1.DeleteRecordRequest{
+				Table:        table,
+				PartitionKey: pk,
+				SortKey:      sk,
+				Version:      winner.Version,
+				Timestamp:    winner.Timestamp,
+				NodeId:       winner.NodeId,
+				IsRepair:     true,
+			})
+		} else {
+			_, _ = client.PutRecord(ctx, &v1.PutRecordRequest{
+				Table:        table,
+				PartitionKey: pk,
+				SortKey:      sk,
+				Value:        winner.Value,
+				Version:      winner.Version,
+				Timestamp:    winner.Timestamp,
+				NodeId:       winner.NodeId,
+				IsRepair:     true,
+			})
+		}
+	}
 }
 
 func (server *Server) updateShardHealthGaugesLocked() {

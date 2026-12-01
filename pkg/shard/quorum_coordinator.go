@@ -183,6 +183,9 @@ func (qc *QuorumCoordinator) ReplicateWrite(ctx context.Context, opType, table, 
 			} else {
 				failures++
 				if failures > maxFailures {
+					if quorumCtx.Err() == context.DeadlineExceeded {
+						return 0, 0, status.Errorf(codes.DeadlineExceeded, "%v: timed out waiting for %d follower acks (received %d)", ErrQuorumTimeout, requiredFollowerAcks, acks)
+					}
 					return 0, 0, status.Errorf(codes.Unavailable, "%v: failed follower acks exceeded threshold", ErrQuorumUnavailable)
 				}
 			}

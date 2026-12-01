@@ -235,3 +235,38 @@ go test -v -run TestRunM3Benchmark ./benchmarks/ycsb
 - **Added**: YCSB benchmark comparison report (`docs/benchmarks/m3_ycsb_report.md`) demonstrating 111%–171% throughput gains and <1.2ms $p99$ tail latency.
 - **Added**: Architectural Decision Records ADR-0008, ADR-0009, and ADR-0010.
 - **Added**: AI architectural critique and defense documentation (`docs/reviews/m3_ai_critique.md`).
+
+
+---
+
+## 7. Milestone 4 — Observability, Failure Handling, LWW & MCP
+
+### Observability Stack (`infra/monitoring/`)
+- **Prometheus (`/metrics`)**: Both Coordinator (`:8080/metrics`) and Shards (`:8081/metrics`) expose latency histograms (`kv_http_request_duration_seconds`, `kv_shard_request_duration_seconds`), throughput (`kv_http_requests_total`), errors (`kv_http_errors_total`), shard health (`kv_cluster_shards_active`, `kv_cluster_shards_unhealthy`), replication lag (`kv_shard_replication_lag_seconds`, `kv_shard_replication_lag_offsets`), and key distribution (`kv_shard_keys_total`).
+- **Distributed Trace Correlation**: `X-Trace-ID` HTTP middleware and gRPC interceptors (`pkg/observability`) propagate `trace_id` end-to-end into structured JSON logs (`log/slog`).
+- **Bring Up Monitoring**:
+```bash
+cd infra/monitoring && docker compose up -d
+# Prometheus: http://localhost:9090 | Alertmanager: http://localhost:9093 | Grafana: http://localhost:3000 (admin/admin)
+```
+
+### Node Failure Detection & LWW Conflict Resolution
+- **Health Prober**: Coordinator polls each registered shard's `/healthz` every 5s (`pkg/coordinator/health_prober.go`). After 3 consecutive failures (~15s), the replica is marked `unhealthy` and excluded from routing until it recovers.
+- **LWW & Read-Repair**: Records are ordered by `(Timestamp, Version, NodeID)` (`pkg/storage/lww.go`). Stale writes/tombstones are rejected locally, and quorum reads asynchronously repair lagging replicas.
+
+### Authorized MCP Server (`cmd/mcp-server`)
+- **Tools**: `kv_exists`, `kv_read`, `kv_create`, `kv_delete` (table DDL and internal cluster endpoints are excluded).
+- **Authorization**: Controlled via `MCP_ALLOWED_SCOPES` (default `read,write`; `delete` requires explicit opt-in) and `MCP_AUTH_TOKEN` in `--http` mode.
+```bash
+# Stdio mode (Claude Desktop / Q CLI)
+COORDINATOR_URL=http://localhost:8080 MCP_ALLOWED_SCOPES=read,write go run ./cmd/mcp-server
+
+# HTTP JSON-RPC mode
+COORDINATOR_URL=http://localhost:8080 MCP_HTTP_ADDR=:8090 MCP_AUTH_TOKEN=dev-secret MCP_ALLOWED_SCOPES=read,write,delete go run ./cmd/mcp-server
+```
+
+### Mandatory ADRs (Milestone 4)
+- **[ADR-0011](docs/adr/0011-metrics-and-slis.md)**: Metrics Selection and SLIs
+- **[ADR-0012](docs/adr/0012-slo-targets.md)**: Service Level Objective (SLO) Targets
+- **[ADR-0013](docs/adr/0013-mcp-authorization-boundaries.md)**: MCP Server Agent Authorization and Capability Boundaries
+- **AI Design Review**: [docs/reviews/m4_ai_critique.md](docs/reviews/m4_ai_critique.md)

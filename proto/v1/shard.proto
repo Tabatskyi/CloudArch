@@ -23,12 +23,20 @@ message PutRecordRequest {
   string partition_key = 2;
   string sort_key = 3;
   bytes value = 4;
+  uint64 version = 5;
+  int64 timestamp = 6;
+  string node_id = 7;
+  bool is_repair = 8;
 }
 
 message DeleteRecordRequest {
   string table = 1;
   string partition_key = 2;
   string sort_key = 3;
+  uint64 version = 4;
+  int64 timestamp = 5;
+  string node_id = 6;
+  bool is_repair = 7;
 }
 
 message DeleteRecordResponse {
@@ -52,6 +60,7 @@ message RecordResponse {
   uint64 version = 5;
   int64 timestamp = 6;
   bool is_tombstone = 7;
+  string node_id = 8;
 }
 
 message QueryRecordsResponse {

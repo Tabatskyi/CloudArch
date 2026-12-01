@@ -1,0 +1,38 @@
+groups:
+  - name: cloudarch-kv-alerts
+    rules:
+      - alert: NodeDown
+        expr: up == 0
+        for: 15s
+        labels:
+          severity: critical
+        annotations:
+          summary: "KV store node {{ $labels.instance }} is down"
+          description: "Prometheus failed to scrape {{ $labels.job }} ({{ $labels.instance }}) for 15s."
+
+      - alert: HighP99Latency
+        expr: histogram_quantile(0.99, sum(rate(kv_http_request_duration_seconds_bucket[5m])) by (le)) > 0.05
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Coordinator p99 latency exceeds 50ms SLO"
+          description: "Current 5m p99 latency is {{ $value | humanizeDuration }} (SLO <= 50ms)."
+
+      - alert: HighReplicationLag
+        expr: kv_shard_replication_lag_seconds > 2
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Follower replication lag exceeds 2s on {{ $labels.replica_id }}"
+          description: "Shard {{ $labels.shard_id }} replica {{ $labels.replica_id }} lag is {{ $value }}s."
+
+      - alert: UnhealthyShardsDetected
+        expr: kv_cluster_shards_unhealthy > 0
+        for: 15s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Coordinator detected {{ $value }} unhealthy shard replica(s)"
+          description: "One or more shard replicas failed /healthz checks and were excluded from routing."

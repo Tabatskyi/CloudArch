@@ -131,7 +131,15 @@ func (engine *Engine) PutRecord(table string, rec api.Record) error {
 	}
 
 	partition := tableStore.getOrCreatePartition(rec.PartitionKey)
+	explicitMetadata := rec.Version > 0 || rec.Timestamp > 0
 	if existing, found := partition.Get(rec.SortKey); found {
+		if explicitMetadata {
+			incoming := LWWStamp{Timestamp: rec.Timestamp, Version: rec.Version, NodeID: rec.NodeID}
+			current := LWWStamp{Timestamp: existing.Timestamp, Version: existing.Version, NodeID: existing.NodeID}
+			if CompareLWW(incoming, current) < 0 {
+				return nil
+			}
+		}
 		if rec.Version == 0 {
 			rec.Version = existing.Version + 1
 		}
@@ -201,6 +209,11 @@ func (engine *Engine) DeleteRecord(table, partitionKey, sortKey string) error {
 
 // DeleteRecordWithVersion marks a record as a tombstone with explicit version and timestamp.
 func (engine *Engine) DeleteRecordWithVersion(table, partitionKey, sortKey string, version uint64, ts int64) error {
+	return engine.DeleteRecordWithLWW(table, partitionKey, sortKey, version, ts, "")
+}
+
+// DeleteRecordWithLWW marks a record as a tombstone using LWW conflict guards.
+func (engine *Engine) DeleteRecordWithLWW(table, partitionKey, sortKey string, version uint64, ts int64, nodeID string) error {
 	engine.mutex.RLock()
 	tableStore, exists := engine.tables[table]
 	engine.mutex.RUnlock()
@@ -210,8 +223,16 @@ func (engine *Engine) DeleteRecordWithVersion(table, partitionKey, sortKey strin
 	}
 
 	partition := tableStore.getOrCreatePartition(partitionKey)
+	explicitMetadata := version > 0 || ts > 0
 	existing, found := partition.Get(sortKey)
 	if found {
+		if explicitMetadata {
+			incoming := LWWStamp{Timestamp: ts, Version: version, NodeID: nodeID}
+			current := LWWStamp{Timestamp: existing.Timestamp, Version: existing.Version, NodeID: existing.NodeID}
+			if CompareLWW(incoming, current) < 0 {
+				return nil
+			}
+		}
 		if version == 0 {
 			version = existing.Version + 1
 		}
@@ -229,6 +250,7 @@ func (engine *Engine) DeleteRecordWithVersion(table, partitionKey, sortKey strin
 		Value:        nil,
 		Version:      version,
 		Timestamp:    ts,
+		NodeID:       nodeID,
 		IsTombstone:  true,
 	}
 	partition.Put(tombstone)
