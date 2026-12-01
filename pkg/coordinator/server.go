@@ -40,23 +40,25 @@ type Config struct {
 
 // Server is the HTTP server for the Coordinator node.
 type Server struct {
-	cfg           Config
-	ring          *ring.Ring
-	grpcPool      *GRPCPool
-	mu            sync.RWMutex
-	tables        map[string]api.TableDefinition
-	shards        map[string]api.ShardInfo
-	probeFailures map[string]int
-	mux           *http.ServeMux
-	handler       http.Handler
-	server        *http.Server
-	startTime     time.Time
-	httpClient    *http.Client
-	readCounter   uint64
-	writeQuorum   int
-	readQuorum    int
-	metrics       *observability.CoordinatorMetrics
-	logger        *slog.Logger
+	cfg                 Config
+	ring                *ring.Ring
+	prevRing            *ring.Ring
+	rebalanceInProgress atomic.Bool
+	grpcPool            *GRPCPool
+	mu                  sync.RWMutex
+	tables              map[string]api.TableDefinition
+	shards              map[string]api.ShardInfo
+	probeFailures       map[string]int
+	mux                 *http.ServeMux
+	handler             http.Handler
+	server              *http.Server
+	startTime           time.Time
+	httpClient          *http.Client
+	readCounter         uint64
+	writeQuorum         int
+	readQuorum          int
+	metrics             *observability.CoordinatorMetrics
+	logger              *slog.Logger
 }
 
 // NewServer creates a new Coordinator server.
@@ -115,9 +117,26 @@ func (server *Server) Ring() *ring.Ring {
 func (server *Server) registerRoutes() {
 	server.mux.Handle("/metrics", server.metrics.Handler())
 	server.mux.HandleFunc("/healthz", server.handleHealthz)
+	server.mux.HandleFunc("/health", server.handleHealthz)
+	server.mux.HandleFunc("/version", server.handleVersion)
 	server.mux.HandleFunc("/internal/v1/shards", server.handleInternalShards)
+	server.mux.HandleFunc("/internal/v1/shards/", server.handleInternalShardByID)
+	server.mux.HandleFunc("/internal/v1/rebalance", server.handleInternalRebalance)
 	server.mux.HandleFunc("/api/v1/tables", server.handleTables)
 	server.mux.HandleFunc("/api/v1/tables/", server.handleTableSubroutes)
+}
+
+func (server *Server) handleVersion(writer http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodGet {
+		http.Error(writer, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(writer, http.StatusOK, api.BuildInfo{
+		Service:   "coordinator",
+		Version:   api.BuildVersion,
+		GitCommit: api.GitCommit,
+		BuildTime: api.BuildTime,
+	})
 }
 
 func (server *Server) handleHealthz(writer http.ResponseWriter, request *http.Request) {
@@ -171,6 +190,10 @@ func (server *Server) handleInternalShards(writer http.ResponseWriter, request *
 		}
 
 		server.mu.Lock()
+		existingGroups := server.ring.GetReplicaGroups()
+		if _, knownGroup := existingGroups[reg.ShardID]; !knownGroup && len(existingGroups) > 0 && !server.rebalanceInProgress.Load() {
+			server.prevRing = server.ring.Clone()
+		}
 		server.ring.AddReplica(reg.ShardID, reg.ReplicaID, reg.Role, reg.GRPCAddress, reg.HTTPAddress)
 
 		shardKey := fmt.Sprintf("%s/%s", reg.ShardID, reg.ReplicaID)
@@ -500,88 +523,31 @@ func (server *Server) proxyRecords(writer http.ResponseWriter, request *http.Req
 			return
 		}
 
-		// 2. Balanced Read Load Distribution: Select R=2 distinct healthy replicas in round-robin fashion
-		allMembers := make([]*ring.ReplicaMember, 0, len(healthyMembers))
+		// 2. Quorum Read with LWW resolution & async read-repair
+		healthyRPCCount := 0
 		for _, m := range healthyMembers {
 			if m.GRPCAddress != "" {
-				allMembers = append(allMembers, m)
+				healthyRPCCount++
 			}
 		}
-
-		if len(allMembers) < server.readQuorum {
+		if healthyRPCCount < server.readQuorum {
 			writeError(writer, http.StatusServiceUnavailable, "read quorum unavailable: insufficient gRPC endpoints", "")
 			return
 		}
 
-		// Select R distinct replicas via rotating index
-		rCount := server.readQuorum
-		startIdx := int(atomic.AddUint64(&server.readCounter, 1) % uint64(len(allMembers)))
-		selected := make([]*ring.ReplicaMember, 0, rCount)
-		for i := 0; i < rCount; i++ {
-			idx := (startIdx + i) % len(allMembers)
-			selected = append(selected, allMembers[idx])
-		}
+		newestRecord, notFoundCount, successCount, staleMembers := server.quorumReadGroup(request.Context(), group, table, pk, sk)
 
-		// 3. Parallel gRPC Quorum Reads across R replicas
-		type readResult struct {
-			member   *ring.ReplicaMember
-			resp     *v1.RecordResponse
-			err      error
-			notFound bool
-		}
-		resultChan := make(chan readResult, len(selected))
-		var wg sync.WaitGroup
-
-		for _, member := range selected {
-			wg.Add(1)
-			go func(m *ring.ReplicaMember) {
-				defer wg.Done()
-				c, dialErr := server.grpcPool.GetShardClient(m.GRPCAddress)
-				if dialErr != nil {
-					resultChan <- readResult{member: m, err: dialErr}
-					return
-				}
-				res, rErr := c.GetRecord(request.Context(), &v1.GetRecordRequest{
-					Table:        table,
-					PartitionKey: pk,
-					SortKey:      sk,
-				})
-				nf := false
-				if rErr != nil {
-					if st, ok := status.FromError(rErr); ok && st.Code() == codes.NotFound {
-						nf = true
-					}
-				}
-				resultChan <- readResult{member: m, resp: res, err: rErr, notFound: nf}
-			}(member)
-		}
-
-		wg.Wait()
-		close(resultChan)
-
-		// 4. Resolve LWW winner across R responses and collect stale replicas for read-repair
-		var newestRecord *v1.RecordResponse
-		var results []readResult
-		notFoundCount := 0
-		successCount := 0
-
-		for res := range resultChan {
-			results = append(results, res)
-			if res.err != nil {
-				if res.notFound {
-					notFoundCount++
-				}
-				continue
-			}
-			if res.resp != nil {
-				successCount++
-				if newestRecord == nil {
-					newestRecord = res.resp
-				} else {
-					cand := storage.LWWStamp{Timestamp: res.resp.Timestamp, Version: res.resp.Version, NodeID: res.resp.NodeId}
-					curr := storage.LWWStamp{Timestamp: newestRecord.Timestamp, Version: newestRecord.Version, NodeID: newestRecord.NodeId}
-					if storage.CompareLWW(cand, curr) > 0 {
-						newestRecord = res.resp
+		// If not found on new ring while rebalancing is active, fall back to pre-rebalance ring
+		if successCount == 0 && notFoundCount > 0 && server.rebalanceInProgress.Load() {
+			server.mu.RLock()
+			prev := server.prevRing
+			server.mu.RUnlock()
+			if prev != nil {
+				if prevGroup, prevErr := prev.GetReplicaGroup(pk); prevErr == nil && prevGroup != nil && prevGroup.GroupID != group.GroupID {
+					if fbRec, _, fbSuccess, _ := server.quorumReadGroup(request.Context(), prevGroup, table, pk, sk); fbSuccess > 0 && fbRec != nil {
+						newestRecord = fbRec
+						successCount = fbSuccess
+						staleMembers = nil
 					}
 				}
 			}
@@ -597,27 +563,7 @@ func (server *Server) proxyRecords(writer http.ResponseWriter, request *http.Req
 			return
 		}
 
-		// 5. Trigger asynchronous read-repair for any stale or missing replica in the quorum
-		winnerStamp := storage.LWWStamp{
-			Timestamp: newestRecord.Timestamp,
-			Version:   newestRecord.Version,
-			NodeID:    newestRecord.NodeId,
-		}
-		var staleMembers []*ring.ReplicaMember
-		for _, res := range results {
-			if res.notFound {
-				staleMembers = append(staleMembers, res.member)
-			} else if res.err == nil && res.resp != nil {
-				repStamp := storage.LWWStamp{
-					Timestamp: res.resp.Timestamp,
-					Version:   res.resp.Version,
-					NodeID:    res.resp.NodeId,
-				}
-				if storage.CompareLWW(repStamp, winnerStamp) < 0 {
-					staleMembers = append(staleMembers, res.member)
-				}
-			}
-		}
+		// Trigger asynchronous read-repair for any stale or missing replica in the quorum
 		if len(staleMembers) > 0 {
 			traceID := observability.TraceIDFromContext(request.Context())
 			winnerCopy := newestRecord
@@ -803,6 +749,117 @@ func (server *Server) Stop(ctx context.Context) error {
 // ServeHTTP implements http.Handler for testing.
 func (server *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	server.handler.ServeHTTP(writer, request)
+}
+
+func (server *Server) quorumReadGroup(ctx context.Context, group *ring.ReplicaGroup, table, pk, sk string) (*v1.RecordResponse, int, int, []*ring.ReplicaMember) {
+	allMembers := make([]*ring.ReplicaMember, 0, len(group.Members))
+	for _, m := range group.HealthyMembers() {
+		if m.GRPCAddress != "" {
+			allMembers = append(allMembers, m)
+		}
+	}
+	if len(allMembers) == 0 {
+		return nil, 0, 0, nil
+	}
+	rCount := server.readQuorum
+	if rCount > len(allMembers) {
+		rCount = len(allMembers)
+	}
+	startIdx := int(atomic.AddUint64(&server.readCounter, 1) % uint64(len(allMembers)))
+	selected := make([]*ring.ReplicaMember, 0, rCount)
+	for i := 0; i < rCount; i++ {
+		idx := (startIdx + i) % len(allMembers)
+		selected = append(selected, allMembers[idx])
+	}
+
+	type readResult struct {
+		member   *ring.ReplicaMember
+		resp     *v1.RecordResponse
+		err      error
+		notFound bool
+	}
+	resultChan := make(chan readResult, len(selected))
+	var wg sync.WaitGroup
+
+	for _, member := range selected {
+		wg.Add(1)
+		go func(m *ring.ReplicaMember) {
+			defer wg.Done()
+			c, dialErr := server.grpcPool.GetShardClient(m.GRPCAddress)
+			if dialErr != nil {
+				resultChan <- readResult{member: m, err: dialErr}
+				return
+			}
+			res, rErr := c.GetRecord(ctx, &v1.GetRecordRequest{
+				Table:        table,
+				PartitionKey: pk,
+				SortKey:      sk,
+			})
+			nf := false
+			if rErr != nil {
+				if st, ok := status.FromError(rErr); ok && st.Code() == codes.NotFound {
+					nf = true
+				}
+			}
+			resultChan <- readResult{member: m, resp: res, err: rErr, notFound: nf}
+		}(member)
+	}
+
+	wg.Wait()
+	close(resultChan)
+
+	var newestRecord *v1.RecordResponse
+	var results []readResult
+	notFoundCount := 0
+	successCount := 0
+
+	for res := range resultChan {
+		results = append(results, res)
+		if res.err != nil {
+			if res.notFound {
+				notFoundCount++
+			}
+			continue
+		}
+		if res.resp != nil {
+			successCount++
+			if newestRecord == nil {
+				newestRecord = res.resp
+			} else {
+				cand := storage.LWWStamp{Timestamp: res.resp.Timestamp, Version: res.resp.Version, NodeID: res.resp.NodeId}
+				curr := storage.LWWStamp{Timestamp: newestRecord.Timestamp, Version: newestRecord.Version, NodeID: newestRecord.NodeId}
+				if storage.CompareLWW(cand, curr) > 0 {
+					newestRecord = res.resp
+				}
+			}
+		}
+	}
+
+	if successCount == 0 || newestRecord == nil {
+		return nil, notFoundCount, 0, nil
+	}
+
+	winnerStamp := storage.LWWStamp{
+		Timestamp: newestRecord.Timestamp,
+		Version:   newestRecord.Version,
+		NodeID:    newestRecord.NodeId,
+	}
+	var staleMembers []*ring.ReplicaMember
+	for _, res := range results {
+		if res.notFound {
+			staleMembers = append(staleMembers, res.member)
+		} else if res.err == nil && res.resp != nil {
+			repStamp := storage.LWWStamp{
+				Timestamp: res.resp.Timestamp,
+				Version:   res.resp.Version,
+				NodeID:    res.resp.NodeId,
+			}
+			if storage.CompareLWW(repStamp, winnerStamp) < 0 {
+				staleMembers = append(staleMembers, res.member)
+			}
+		}
+	}
+	return newestRecord, notFoundCount, successCount, staleMembers
 }
 
 func (server *Server) dispatchReadRepair(traceID, table, pk, sk string, winner *v1.RecordResponse, stale []*ring.ReplicaMember) {

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -289,6 +290,53 @@ func (engine *Engine) TotalRecords() int {
 		tableStore.mutex.RUnlock()
 	}
 	return total
+}
+
+// ExportAll returns a snapshot of all active records across every table and partition.
+func (engine *Engine) ExportAll() []api.ExportedRecord {
+	engine.mutex.RLock()
+	defer engine.mutex.RUnlock()
+
+	var exported []api.ExportedRecord
+	for tableName, tableStore := range engine.tables {
+		tableStore.mutex.RLock()
+		for _, partition := range tableStore.Partitions {
+			for _, rec := range partition.Range("", "", math.MaxInt32) {
+				exported = append(exported, api.ExportedRecord{
+					Table:  tableName,
+					Record: rec,
+				})
+			}
+		}
+		tableStore.mutex.RUnlock()
+	}
+	return exported
+}
+
+// PurgeKeys physically deletes the specified migrated keys without creating tombstones.
+func (engine *Engine) PurgeKeys(keys []api.PurgeKey) int {
+	engine.mutex.RLock()
+	defer engine.mutex.RUnlock()
+
+	purged := 0
+	for _, k := range keys {
+		tableStore, exists := engine.tables[k.Table]
+		if !exists {
+			continue
+		}
+		tableStore.mutex.Lock()
+		partition, ok := tableStore.Partitions[k.PartitionKey]
+		if ok {
+			if partition.Delete(k.SortKey) {
+				purged++
+			}
+			if partition.Count() == 0 {
+				delete(tableStore.Partitions, k.PartitionKey)
+			}
+		}
+		tableStore.mutex.Unlock()
+	}
+	return purged
 }
 
 type snapshotData struct {

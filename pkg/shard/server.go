@@ -120,8 +120,51 @@ func (server *Server) Engine() *storage.Engine {
 func (server *Server) registerRoutes() {
 	server.mux.Handle("/metrics", server.handleMetrics())
 	server.mux.HandleFunc("/healthz", server.handleHealthz)
+	server.mux.HandleFunc("/health", server.handleHealthz)
+	server.mux.HandleFunc("/version", server.handleVersion)
+	server.mux.HandleFunc("/internal/v1/export", server.handleInternalExport)
+	server.mux.HandleFunc("/internal/v1/purge", server.handleInternalPurge)
 	server.mux.HandleFunc("/api/v1/tables", server.handleTables)
 	server.mux.HandleFunc("/api/v1/tables/", server.handleTableRoutes)
+}
+
+func (server *Server) handleInternalExport(writer http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodGet {
+		http.Error(writer, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	records := server.engine.ExportAll()
+	if records == nil {
+		records = []api.ExportedRecord{}
+	}
+	writeJSON(writer, http.StatusOK, records)
+}
+
+func (server *Server) handleInternalPurge(writer http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodPost {
+		http.Error(writer, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req api.PurgeRequest
+	if err := json.NewDecoder(request.Body).Decode(&req); err != nil {
+		writeError(writer, http.StatusBadRequest, "invalid purge payload", err.Error())
+		return
+	}
+	purged := server.engine.PurgeKeys(req.Keys)
+	writeJSON(writer, http.StatusOK, api.PurgeResponse{Purged: purged})
+}
+
+func (server *Server) handleVersion(writer http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodGet {
+		http.Error(writer, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(writer, http.StatusOK, api.BuildInfo{
+		Service:   "shard",
+		Version:   api.BuildVersion,
+		GitCommit: api.GitCommit,
+		BuildTime: api.BuildTime,
+	})
 }
 
 func (server *Server) handleMetrics() http.Handler {

@@ -314,3 +314,45 @@ func (ring *Ring) MemberCount() int {
 	}
 	return len(ring.nodeAddress)
 }
+
+// Clone returns a deep snapshot copy of the ring for rebalance comparison and read-fallback.
+func (ring *Ring) Clone() *Ring {
+	ring.mutex.RLock()
+	defer ring.mutex.RUnlock()
+
+	ringCopy := make([]uint32, len(ring.ring))
+	copy(ringCopy, ring.ring)
+
+	vnodesCopy := make(map[uint32]string, len(ring.vnodes))
+	maps.Copy(vnodesCopy, ring.vnodes)
+
+	addrCopy := make(map[string]string, len(ring.nodeAddress))
+	maps.Copy(addrCopy, ring.nodeAddress)
+
+	groupsCopy := make(map[string]*ReplicaGroup, len(ring.groups))
+	for gid, g := range ring.groups {
+		membersCopy := make(map[string]*ReplicaMember, len(g.Members))
+		var leaderCopy *ReplicaMember
+		for mid, m := range g.Members {
+			cp := *m
+			membersCopy[mid] = &cp
+			if g.Leader != nil && g.Leader.ReplicaID == m.ReplicaID {
+				leaderCopy = &cp
+			}
+		}
+		groupsCopy[gid] = &ReplicaGroup{
+			GroupID: g.GroupID,
+			Members: membersCopy,
+			Leader:  leaderCopy,
+		}
+	}
+
+	return &Ring{
+		virtualNodes: ring.virtualNodes,
+		hashFunc:     ring.hashFunc,
+		ring:         ringCopy,
+		vnodes:       vnodesCopy,
+		nodeAddress:  addrCopy,
+		groups:       groupsCopy,
+	}
+}

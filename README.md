@@ -270,3 +270,39 @@ COORDINATOR_URL=http://localhost:8080 MCP_HTTP_ADDR=:8090 MCP_AUTH_TOKEN=dev-sec
 - **[ADR-0012](docs/adr/0012-slo-targets.md)**: Service Level Objective (SLO) Targets
 - **[ADR-0013](docs/adr/0013-mcp-authorization-boundaries.md)**: MCP Server Agent Authorization and Capability Boundaries
 - **AI Design Review**: [docs/reviews/m4_ai_critique.md](docs/reviews/m4_ai_critique.md)
+
+
+---
+
+## 8. Milestone 5 — Production Readiness: Autoscaling, Rebalancing, Ops Agent & Actuators
+
+### Actuator Endpoints (`/health`, `/version`)
+- **Health**: `GET /health` (aliased to `/healthz`) on both Coordinator (`:8080/health`) and Shards (`:8081/health`).
+- **Build Version**: `GET /version` returns `service`, `version`, `gitCommit`, and `buildTime` (injected via `-ldflags "-X github.com/vasenka88/cloudarch/pkg/api.BuildVersion=..."`).
+
+### Zero-Downtime Shard Rebalancing (`pkg/coordinator/rebalancer.go`)
+- **`POST /internal/v1/rebalance`**: Scans source shards (`GET /internal/v1/export`), migrates **only** keys whose consistent-hash owner changed, preserves LWW metadata (`Timestamp`, `Version`, `NodeID`), purges migrated keys (`POST /internal/v1/purge`), and uses `prevRing` read-fallback during active migration so reads never return false 404s.
+- **`DELETE /internal/v1/shards/{shardId}`**: Safely drains all keys from a shard group to surviving shards before removing it.
+
+### Latency-Driven Autoscaling (`cmd/autoscaler`, `infra/compute/autoscaling.tf`)
+- Evaluates coordinator p99 latency (`kv_http_request_duration_seconds_bucket`) — **not CPU** — scaling out when `p99 > 50ms` and scaling in only after `p99 < 15ms` for the cooldown window.
+```bash
+COORDINATOR_URL=http://localhost:8080 go run ./cmd/autoscaler --scale-up-p99-ms 50 --scale-down-p99-ms 15 --cooldown 2m
+```
+
+### Human-Gated Ops Agent (`cmd/ops-agent`, `pkg/opsagent`)
+- Scrapes `/metrics` and Alertmanager alerts, proposes `scale_up`, `scale_down`, `rebalance`, or `noop` in `pending_approval` state, and requires explicit operator approval before execution:
+```bash
+COORDINATOR_URL=http://localhost:8080 go run ./cmd/ops-agent --listen :8095
+# Trigger analysis & review proposals:
+curl -X POST http://localhost:8095/api/v1/ops/analyze
+curl http://localhost:8095/api/v1/ops/proposals
+curl -X POST http://localhost:8095/api/v1/ops/proposals/prop-0001/approve -d '{"operator":"admin"}'
+```
+
+### Mandatory ADRs & Final Report (Milestone 5)
+- **[ADR-0014](docs/adr/0014-autoscaling-metric-and-thresholds.md)**: Latency-Based Autoscaling Metric and Thresholds
+- **[ADR-0015](docs/adr/0015-shard-rebalancing-algorithm.md)**: Zero-Downtime Shard Rebalancing Algorithm
+- **[ADR-0016](docs/adr/0016-ops-agent-autonomy-limits.md)**: Ops Agent Autonomy Limits and Human Approval Gate
+- **M5 YCSB Report**: [docs/benchmarks/m5_ycsb_report.md](docs/benchmarks/m5_ycsb_report.md)
+- **AI Design Review**: [docs/reviews/m5_ai_critique.md](docs/reviews/m5_ai_critique.md)

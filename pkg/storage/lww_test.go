@@ -85,3 +85,26 @@ func TestEngine_LWWRejectsStaleWritesAndDeletes(t *testing.T) {
 		t.Fatalf("expected ErrRecordNotFound after newer tombstone, got %v", err)
 	}
 }
+
+func TestEngine_ExportAllAndPurgeKeys(t *testing.T) {
+	eng := NewEngine("")
+	_ = eng.CreateTable(api.TableDefinition{TableName: "events", PartitionKey: "uid", SortKey: "ts"})
+	_ = eng.PutRecord("events", api.Record{PartitionKey: "u1", SortKey: "1", Value: "a"})
+	_ = eng.PutRecord("events", api.Record{PartitionKey: "u2", SortKey: "2", Value: "b"})
+
+	exported := eng.ExportAll()
+	if len(exported) != 2 {
+		t.Fatalf("expected 2 exported records, got %d", len(exported))
+	}
+
+	purged := eng.PurgeKeys([]api.PurgeKey{{Table: "events", PartitionKey: "u1", SortKey: "1"}})
+	if purged != 1 {
+		t.Fatalf("expected 1 purged key, got %d", purged)
+	}
+	if eng.TotalRecords() != 1 {
+		t.Fatalf("expected 1 remaining record, got %d", eng.TotalRecords())
+	}
+	if _, err := eng.GetRawRecord("events", "u1", "1"); err != ErrRecordNotFound {
+		t.Fatalf("expected purged key physically removed (no tombstone), got %v", err)
+	}
+}

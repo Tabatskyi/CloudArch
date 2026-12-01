@@ -96,8 +96,10 @@ func (m *CoordinatorMetrics) Middleware(next http.Handler) http.Handler {
 
 func normalizeCoordinatorRoute(path string) string {
 	switch {
-	case path == "/healthz":
-		return "/healthz"
+	case path == "/healthz" || path == "/health":
+		return "/health"
+	case path == "/version":
+		return "/version"
 	case path == "/internal/v1/shards":
 		return "/internal/v1/shards"
 	case path == "/api/v1/tables":

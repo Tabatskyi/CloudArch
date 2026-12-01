@@ -52,3 +52,19 @@ func TestCoordinatorMetricsAndTraceID(t *testing.T) {
 		}
 	}
 }
+
+func TestCoordinatorHealthAndVersionActuators(t *testing.T) {
+	srv := NewServer(Config{})
+
+	for _, path := range []string{"/health", "/healthz", "/version"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 on %s, got %d", path, rec.Code)
+		}
+		if path == "/version" && !strings.Contains(rec.Body.String(), `"service":"coordinator"`) {
+			t.Fatalf("expected coordinator service in /version, got %s", rec.Body.String())
+		}
+	}
+}

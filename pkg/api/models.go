@@ -74,6 +74,38 @@ type ErrorResponse struct {
 	Details string `json:"details,omitempty"`
 }
 
+// ExportedRecord pairs a table name with a stored record for rebalancing migration.
+type ExportedRecord struct {
+	Table  string `json:"table"`
+	Record Record `json:"record"`
+}
+
+// PurgeKey identifies a single record to physically remove after migration.
+type PurgeKey struct {
+	Table        string `json:"table"`
+	PartitionKey string `json:"partitionKey"`
+	SortKey      string `json:"sortKey,omitempty"`
+}
+
+// PurgeRequest requests removal of migrated keys from a source shard.
+type PurgeRequest struct {
+	Keys []PurgeKey `json:"keys"`
+}
+
+// PurgeResponse reports how many keys were removed.
+type PurgeResponse struct {
+	Purged int `json:"purged"`
+}
+
+// RebalanceReport summarizes a cluster key-migration run.
+type RebalanceReport struct {
+	MigratedKeys int            `json:"migratedKeys"`
+	PurgedKeys   int            `json:"purgedKeys"`
+	BeforeCounts map[string]int `json:"beforeCounts"`
+	AfterCounts  map[string]int `json:"afterCounts"`
+	DurationMs   int64          `json:"durationMs"`
+}
+
 // SuccessResponse represents a generic success acknowledgment.
 type SuccessResponse struct {
 	Success bool   `json:"success"`

@@ -249,3 +249,19 @@ func TestSetMemberStatus_ExcludesUnhealthy(t *testing.T) {
 		t.Fatal("expected all 3 members and leader restored to active")
 	}
 }
+
+func TestRingClone_IndependentSnapshot(t *testing.T) {
+	r := NewRing(50, nil)
+	r.AddReplica("shard-1", "r1", "leader", "127.0.0.1:9091", "127.0.0.1:8081")
+	r.AddReplica("shard-2", "r2", "leader", "127.0.0.1:9092", "127.0.0.1:8082")
+
+	snap := r.Clone()
+	r.AddReplica("shard-3", "r3", "leader", "127.0.0.1:9093", "127.0.0.1:8083")
+
+	if snap.MemberCount() != 2 {
+		t.Fatalf("expected cloned snapshot to retain 2 groups, got %d", snap.MemberCount())
+	}
+	if r.MemberCount() != 3 {
+		t.Fatalf("expected original ring to have 3 groups, got %d", r.MemberCount())
+	}
+}
