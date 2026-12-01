@@ -129,7 +129,11 @@ func (qc *QuorumCoordinator) ReplicateWrite(ctx context.Context, opType, table, 
 	quorumCtx, cancel := context.WithTimeout(ctx, qc.timeout)
 	defer cancel()
 
-	ackChan := make(chan bool, len(peers))
+	type ackResult struct {
+		success  bool
+		timedOut bool
+	}
+	ackChan := make(chan ackResult, len(peers))
 	req := &v1.AppendEntriesRequest{
 		LeaderId: qc.nodeID,
 		Term:     1,
@@ -138,12 +142,9 @@ func (qc *QuorumCoordinator) ReplicateWrite(ctx context.Context, opType, table, 
 
 	for addr, client := range peers {
 		go func(peerAddr string, c v1.ReplicationServiceClient) {
-			rpcCtx, rpcCancel := context.WithTimeout(context.Background(), qc.timeout)
-			defer rpcCancel()
-
-			resp, err := c.AppendEntries(rpcCtx, req)
+			resp, err := c.AppendEntries(quorumCtx, req)
 			if err == nil && resp != nil && resp.Success {
-				ackChan <- true
+				ackChan <- ackResult{success: true}
 				return
 			}
 
@@ -156,34 +157,40 @@ func (qc *QuorumCoordinator) ReplicateWrite(ctx context.Context, opType, table, 
 						Term:     1,
 						Entries:  missing,
 					}
-					retryResp, retryErr := c.AppendEntries(rpcCtx, catchUpReq)
+					retryResp, retryErr := c.AppendEntries(quorumCtx, catchUpReq)
 					if retryErr == nil && retryResp != nil && retryResp.Success {
-						ackChan <- true
+						ackChan <- ackResult{success: true}
 						return
 					}
+					err = retryErr
 				}
 			}
 
-			ackChan <- false
+			isTimeout := status.Code(err) == codes.DeadlineExceeded || quorumCtx.Err() == context.DeadlineExceeded
+			ackChan <- ackResult{success: false, timedOut: isTimeout}
 		}(addr, client)
 	}
 
 	// 5. Await required follower acks
 	acks := 0
 	failures := 0
+	anyTimeout := false
 	maxFailures := len(peers) - requiredFollowerAcks
 
 	for acks < requiredFollowerAcks {
 		select {
 		case <-quorumCtx.Done():
 			return 0, 0, status.Errorf(codes.DeadlineExceeded, "%v: timed out waiting for %d follower acks (received %d)", ErrQuorumTimeout, requiredFollowerAcks, acks)
-		case success := <-ackChan:
-			if success {
+		case res := <-ackChan:
+			if res.success {
 				acks++
 			} else {
 				failures++
+				if res.timedOut {
+					anyTimeout = true
+				}
 				if failures > maxFailures {
-					if quorumCtx.Err() == context.DeadlineExceeded {
+					if anyTimeout || quorumCtx.Err() == context.DeadlineExceeded {
 						return 0, 0, status.Errorf(codes.DeadlineExceeded, "%v: timed out waiting for %d follower acks (received %d)", ErrQuorumTimeout, requiredFollowerAcks, acks)
 					}
 					return 0, 0, status.Errorf(codes.Unavailable, "%v: failed follower acks exceeded threshold", ErrQuorumUnavailable)
