@@ -4,6 +4,13 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+if [ -f "$ROOT_DIR/.env" ]; then
+  set -a
+  # shellcheck disable=SC1091
+  source "$ROOT_DIR/.env"
+  set +a
+fi
+
 DATA_DIR="${DATA_DIR:-/tmp/cloudarch-local-data}"
 LOG_DIR="${LOG_DIR:-/tmp/cloudarch-local-logs}"
 START_MONITORING=true
@@ -24,6 +31,7 @@ go build -o "$ROOT_DIR/bin/coordinator" ./cmd/coordinator
 go build -o "$ROOT_DIR/bin/shard" ./cmd/shard
 go build -o "$ROOT_DIR/bin/ops-agent" ./cmd/ops-agent
 go build -o "$ROOT_DIR/bin/mcp-server" ./cmd/mcp-server
+go build -o "$ROOT_DIR/bin/analyst-agent" ./cmd/analyst-agent
 go build -o "$ROOT_DIR/bin/autoscaler" ./cmd/autoscaler
 
 PIDS=()
@@ -97,6 +105,11 @@ PIDS+=($!)
   > "$LOG_DIR/mcp-server.log" 2>&1 &
 PIDS+=($!)
 
+echo "==> Starting Agentic Analyst on :8096..."
+"$ROOT_DIR/bin/analyst-agent" -mcp-url http://localhost:8090/mcp -mcp-token "${MCP_AUTH_TOKEN:-dev-secret}" -listen :8096 \
+  > "$LOG_DIR/analyst-agent.log" 2>&1 &
+PIDS+=($!)
+
 if [ "$START_AUTOSCALER" = true ]; then
   echo "==> Starting Latency Autoscaler..."
   "$ROOT_DIR/bin/autoscaler" -coordinator http://localhost:8080 -interval 10s \
@@ -113,6 +126,11 @@ echo " Coordinator API : http://localhost:8080  (/health, /version, /metrics)"
 echo " Shards HTTP     : http://localhost:8081..8086"
 echo " Ops Agent API   : http://localhost:8095  (/api/v1/ops/proposals)"
 echo " MCP HTTP Server : http://localhost:8090/mcp (Bearer ${MCP_AUTH_TOKEN:-dev-secret})"
+ANALYST_MODE="deterministic (offline)"
+if [ -n "${LLM_API_KEY:-}" ] || [ -n "${LLM_API_URL:-}" ]; then
+  ANALYST_MODE="llm (model=${LLM_MODEL:-gpt-4o-mini})"
+fi
+echo " Analyst Agent API : http://localhost:8096  (/api/v1/analyst/ask, /health) [$ANALYST_MODE]"
 if [ "$START_MONITORING" = true ]; then
 echo " Prometheus      : http://localhost:9090"
 echo " Alertmanager    : http://localhost:9093"

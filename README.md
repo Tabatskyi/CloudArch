@@ -255,7 +255,7 @@ cd infra/monitoring && docker compose up -d
 - **LWW & Read-Repair**: Records are ordered by `(Timestamp, Version, NodeID)` (`pkg/storage/lww.go`). Stale writes/tombstones are rejected locally, and quorum reads asynchronously repair lagging replicas.
 
 ### Authorized MCP Server (`cmd/mcp-server`)
-- **Tools**: `kv_exists`, `kv_read`, `kv_create`, `kv_delete` (table DDL and internal cluster endpoints are excluded).
+- **Tools**: `kv_list_tables`, `kv_query` (bounded intra-partition scan capped at `limit <= 100`, `read` scope), `kv_exists`, `kv_read`, `kv_create`, `kv_delete` (table DDL and internal cluster endpoints remain excluded).
 - **Authorization**: Controlled via `MCP_ALLOWED_SCOPES` (default `read,write`; `delete` requires explicit opt-in) and `MCP_AUTH_TOKEN` in `--http` mode.
 ```bash
 # Stdio mode (Claude Desktop / Q CLI)
@@ -306,3 +306,44 @@ curl -X POST http://localhost:8095/api/v1/ops/proposals/prop-0001/approve -d '{"
 - **[ADR-0016](docs/adr/0016-ops-agent-autonomy-limits.md)**: Ops Agent Autonomy Limits and Human Approval Gate
 - **M5 YCSB Report**: [docs/benchmarks/m5_ycsb_report.md](docs/benchmarks/m5_ycsb_report.md)
 - **AI Design Review**: [docs/reviews/m5_ai_critique.md](docs/reviews/m5_ai_critique.md)
+
+---
+
+## 9. Bonus Task 2 — Agentic Analyst with Verifiable Provenance (ADV-3)
+
+`cmd/analyst-agent` (`pkg/analyst`) answers natural-language questions over the KV store **strictly through read-only MCP tools** (`kv_list_tables`, `kv_exists`, `kv_read`, bounded `kv_query`) and never calls Coordinator or Shard endpoints directly.
+
+### Provenance & Safety Guarantees
+- **Server-Verified Citations**: Every `tools/call` result returned by `mcp-server` is parsed in Go into `Citation` (`tool`, `table`, `partition_key`, `sort_key`, `version`, `timestamp`, `trace_id`, `excerpt`) and `ToolCallTrace` structs. Inline `[source: <table>/<pk>[/<sk>][@v<ver>] trace=<trace_id>]` markers are attached alongside structured JSON citations, and missing keys/empty queries return an explicit insufficient-evidence answer with empty `citations` and preserved `tool_calls`.
+- **Prompt-Injection Isolation**: Stored record payloads sent to an LLM are wrapped in `<untrusted_kv_data>...</untrusted_kv_data>` boundaries, write/delete tools (`kv_create`, `kv_delete`) are filtered out and blocked client-side, and `mcp-server` should be run with `MCP_ALLOWED_SCOPES=read` for defense-in-depth.
+
+### Deterministic Offline Usage (No LLM Key Required)
+```bash
+# CLI one-shot question against MCP HTTP server:
+MCP_URL=http://localhost:8090/mcp MCP_AUTH_TOKEN=dev-secret \
+  go run ./cmd/analyst-agent --question "What is the total and average amount for cust-1 in orders?"
+
+# CLI stdio mode spawning mcp-server strictly in read scope:
+go run ./cmd/analyst-agent --mcp-stdio --mcp-bin ./bin/mcp-server --coordinator http://localhost:8080 \
+  --question "What tables exist?"
+
+# HTTP service (:8096):
+MCP_URL=http://localhost:8090/mcp MCP_AUTH_TOKEN=dev-secret \
+  go run ./cmd/analyst-agent --listen :8096
+curl http://localhost:8096/health
+curl -X POST http://localhost:8096/api/v1/analyst/ask \
+  -H "Content-Type: application/json" \
+  -d '{"question":"What is stored for u1 in users?"}'
+```
+
+### OpenAI-Compatible LLM Usage
+Both `cmd/analyst-agent` and `./scripts/dev-up.sh` automatically load `.env` from the repository root (`LLM_API_URL`, `LLM_API_KEY`, `LLM_MODEL`) without overwriting explicit shell environment variables:
+```bash
+# Example using OpenRouter (configured in .env):
+MCP_URL=http://localhost:8090/mcp MCP_AUTH_TOKEN=dev-secret \
+LLM_API_URL=https://openrouter.ai/api/v1 LLM_API_KEY="$OPENROUTER_API_KEY" LLM_MODEL=openai/gpt-4.1-nano \
+  go run ./cmd/analyst-agent --listen :8096
+```
+
+### ADR
+- **[ADR-0017](docs/adr/0017-agentic-analyst-provenance.md)**: Agentic Analyst Provenance, Bounded Querying, and Isolation

@@ -11,10 +11,18 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/vasenka88/cloudarch/pkg/api"
 	"github.com/vasenka88/cloudarch/pkg/observability"
+)
+
+const (
+	defaultQueryLimit = 25
+	maxQueryLimit     = 100
 )
 
 // Config configures the MCP server.
@@ -114,6 +122,30 @@ type callToolResult struct {
 }
 
 var toolDefinitions = []toolDefinition{
+	{
+		Name:        "kv_list_tables",
+		Description: "List registered tables and their partition/sort key schemas. Requires 'read' scope.",
+		InputSchema: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{},
+		},
+	},
+	{
+		Name:        "kv_query",
+		Description: "Query records within a single partition by prefix or sort-key bounds (default limit 25, hard cap 100). Requires 'read' scope.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"table":         map[string]any{"type": "string", "description": "Target table name"},
+				"partition_key": map[string]any{"type": "string", "description": "Record partition key"},
+				"prefix":        map[string]any{"type": "string", "description": "Optional sort key prefix"},
+				"sort_key_from": map[string]any{"type": "string", "description": "Optional inclusive lower bound for sort_key"},
+				"sort_key_to":   map[string]any{"type": "string", "description": "Optional inclusive upper bound for sort_key"},
+				"limit":         map[string]any{"type": "integer", "description": "Maximum records to return (default 25, max 100)"},
+			},
+			"required": []string{"table", "partition_key"},
+		},
+	},
 	{
 		Name:        "kv_exists",
 		Description: "Check whether a key exists in a table without returning its full payload. Requires 'read' scope.",
@@ -308,23 +340,97 @@ func (s *Server) executeTool(ctx context.Context, params callToolParams) callToo
 
 	if requiredScope == "" {
 		audit("unknown_tool")
-		return errorToolResult(fmt.Sprintf("unknown tool %q", params.Name))
+		return errorToolResultWithTrace(fmt.Sprintf("unknown tool %q", params.Name), traceID)
 	}
 	if !s.cfg.AllowedScopes[requiredScope] {
 		audit("forbidden")
-		return errorToolResult(fmt.Sprintf("unauthorized: tool %q requires scope %q", params.Name, requiredScope))
+		return errorToolResultWithTrace(fmt.Sprintf("unauthorized: tool %q requires scope %q", params.Name, requiredScope), traceID)
 	}
-	if table == "" || pk == "" {
-		audit("validation_error")
-		return errorToolResult("validation error: 'table' and 'partition_key' are required non-empty strings")
+
+	requireTableAndPK := func() (callToolResult, bool) {
+		if table == "" || pk == "" {
+			audit("validation_error")
+			return errorToolResultWithTrace("validation error: 'table' and 'partition_key' are required non-empty strings", traceID), false
+		}
+		return callToolResult{}, true
 	}
 
 	switch params.Name {
+	case "kv_list_tables":
+		target := fmt.Sprintf("%s/api/v1/tables", s.cfg.CoordinatorURL)
+		statusCode, body, err := s.doCoordinatorRequest(ctx, traceID, http.MethodGet, target, nil)
+		if err != nil {
+			audit("upstream_error")
+			return errorToolResultWithTrace(fmt.Sprintf("coordinator request failed: %v", err), traceID)
+		}
+		if statusCode != http.StatusOK {
+			audit(fmt.Sprintf("http_%d", statusCode))
+			return errorToolResultWithTrace(fmt.Sprintf("list tables failed (HTTP %d): %s", statusCode, strings.TrimSpace(string(body))), traceID)
+		}
+		var tables []api.TableDefinition
+		if err := json.Unmarshal(body, &tables); err != nil {
+			audit("decode_error")
+			return errorToolResultWithTrace(fmt.Sprintf("invalid coordinator response: %v", err), traceID)
+		}
+		if tables == nil {
+			tables = []api.TableDefinition{}
+		}
+		sort.Slice(tables, func(i, j int) bool {
+			return tables[i].TableName < tables[j].TableName
+		})
+		audit("ok")
+		return jsonToolResult(map[string]any{
+			"tables":   tables,
+			"count":    len(tables),
+			"trace_id": traceID,
+		})
+
+	case "kv_query":
+		if res, ok := requireTableAndPK(); !ok {
+			return res
+		}
+		prefix, _ := params.Arguments["prefix"].(string)
+		sortFrom, _ := params.Arguments["sort_key_from"].(string)
+		sortTo, _ := params.Arguments["sort_key_to"].(string)
+		effectiveLimit := parseQueryLimit(params.Arguments["limit"])
+
+		target := queryURL(s.cfg.CoordinatorURL, table, pk, prefix, sortFrom, sortTo, effectiveLimit)
+		statusCode, body, err := s.doCoordinatorRequest(ctx, traceID, http.MethodGet, target, nil)
+		if err != nil {
+			audit("upstream_error")
+			return errorToolResultWithTrace(fmt.Sprintf("coordinator request failed: %v", err), traceID)
+		}
+		if statusCode != http.StatusOK {
+			audit(fmt.Sprintf("http_%d", statusCode))
+			return errorToolResultWithTrace(fmt.Sprintf("query failed (HTTP %d): %s", statusCode, strings.TrimSpace(string(body))), traceID)
+		}
+		var records []api.Record
+		if err := json.Unmarshal(body, &records); err != nil {
+			audit("decode_error")
+			return errorToolResultWithTrace(fmt.Sprintf("invalid coordinator response: %v", err), traceID)
+		}
+		if records == nil {
+			records = []api.Record{}
+		}
+		audit("ok")
+		return jsonToolResult(map[string]any{
+			"table":         table,
+			"partition_key": pk,
+			"records":       records,
+			"count":         len(records),
+			"limit":         effectiveLimit,
+			"truncated":     len(records) >= effectiveLimit,
+			"trace_id":      traceID,
+		})
+
 	case "kv_exists":
+		if res, ok := requireTableAndPK(); !ok {
+			return res
+		}
 		statusCode, _, err := s.doCoordinatorRequest(ctx, traceID, http.MethodHead, recordURL(s.cfg.CoordinatorURL, table, pk, sk), nil)
 		if err != nil {
 			audit("upstream_error")
-			return errorToolResult(fmt.Sprintf("coordinator request failed: %v", err))
+			return errorToolResultWithTrace(fmt.Sprintf("coordinator request failed: %v", err), traceID)
 		}
 		if statusCode == http.StatusOK {
 			audit("ok")
@@ -335,17 +441,20 @@ func (s *Server) executeTool(ctx context.Context, params callToolParams) callToo
 			return jsonToolResult(map[string]any{"exists": false, "table": table, "partition_key": pk, "sort_key": sk, "trace_id": traceID})
 		}
 		audit(fmt.Sprintf("http_%d", statusCode))
-		return errorToolResult(fmt.Sprintf("coordinator returned HTTP %d", statusCode))
+		return errorToolResultWithTrace(fmt.Sprintf("coordinator returned HTTP %d", statusCode), traceID)
 
 	case "kv_read":
+		if res, ok := requireTableAndPK(); !ok {
+			return res
+		}
 		statusCode, body, err := s.doCoordinatorRequest(ctx, traceID, http.MethodGet, recordURL(s.cfg.CoordinatorURL, table, pk, sk), nil)
 		if err != nil {
 			audit("upstream_error")
-			return errorToolResult(fmt.Sprintf("coordinator request failed: %v", err))
+			return errorToolResultWithTrace(fmt.Sprintf("coordinator request failed: %v", err), traceID)
 		}
 		if statusCode != http.StatusOK {
 			audit(fmt.Sprintf("http_%d", statusCode))
-			return errorToolResult(fmt.Sprintf("read failed (HTTP %d): %s", statusCode, strings.TrimSpace(string(body))))
+			return errorToolResultWithTrace(fmt.Sprintf("read failed (HTTP %d): %s", statusCode, strings.TrimSpace(string(body))), traceID)
 		}
 		audit("ok")
 		var data any
@@ -353,10 +462,13 @@ func (s *Server) executeTool(ctx context.Context, params callToolParams) callToo
 		return jsonToolResult(map[string]any{"record": data, "trace_id": traceID})
 
 	case "kv_create":
+		if res, ok := requireTableAndPK(); !ok {
+			return res
+		}
 		val, hasVal := params.Arguments["value"]
 		if !hasVal {
 			audit("validation_error")
-			return errorToolResult("validation error: 'value' is required for kv_create")
+			return errorToolResultWithTrace("validation error: 'value' is required for kv_create", traceID)
 		}
 		payload, _ := json.Marshal(map[string]any{
 			"partitionKey": pk,
@@ -367,11 +479,11 @@ func (s *Server) executeTool(ctx context.Context, params callToolParams) callToo
 		statusCode, body, err := s.doCoordinatorRequest(ctx, traceID, http.MethodPut, target, payload)
 		if err != nil {
 			audit("upstream_error")
-			return errorToolResult(fmt.Sprintf("coordinator request failed: %v", err))
+			return errorToolResultWithTrace(fmt.Sprintf("coordinator request failed: %v", err), traceID)
 		}
 		if statusCode < 200 || statusCode >= 300 {
 			audit(fmt.Sprintf("http_%d", statusCode))
-			return errorToolResult(fmt.Sprintf("create failed (HTTP %d): %s", statusCode, strings.TrimSpace(string(body))))
+			return errorToolResultWithTrace(fmt.Sprintf("create failed (HTTP %d): %s", statusCode, strings.TrimSpace(string(body))), traceID)
 		}
 		audit("ok")
 		var data any
@@ -379,20 +491,23 @@ func (s *Server) executeTool(ctx context.Context, params callToolParams) callToo
 		return jsonToolResult(map[string]any{"result": data, "trace_id": traceID})
 
 	case "kv_delete":
+		if res, ok := requireTableAndPK(); !ok {
+			return res
+		}
 		statusCode, body, err := s.doCoordinatorRequest(ctx, traceID, http.MethodDelete, recordURL(s.cfg.CoordinatorURL, table, pk, sk), nil)
 		if err != nil {
 			audit("upstream_error")
-			return errorToolResult(fmt.Sprintf("coordinator request failed: %v", err))
+			return errorToolResultWithTrace(fmt.Sprintf("coordinator request failed: %v", err), traceID)
 		}
 		if statusCode != http.StatusNoContent && statusCode != http.StatusOK {
 			audit(fmt.Sprintf("http_%d", statusCode))
-			return errorToolResult(fmt.Sprintf("delete failed (HTTP %d): %s", statusCode, strings.TrimSpace(string(body))))
+			return errorToolResultWithTrace(fmt.Sprintf("delete failed (HTTP %d): %s", statusCode, strings.TrimSpace(string(body))), traceID)
 		}
 		audit("ok")
 		return jsonToolResult(map[string]any{"deleted": true, "table": table, "partition_key": pk, "sort_key": sk, "trace_id": traceID})
 	}
 
-	return errorToolResult("unsupported tool")
+	return errorToolResultWithTrace("unsupported tool", traceID)
 }
 
 func (s *Server) doCoordinatorRequest(ctx context.Context, traceID, method, targetURL string, body []byte) (int, []byte, error) {
@@ -425,9 +540,51 @@ func recordURL(baseURL, table, pk, sk string) string {
 	return u
 }
 
+func queryURL(baseURL, table, pk, prefix, sortFrom, sortTo string, limit int) string {
+	q := url.Values{}
+	q.Set("partitionKey", pk)
+	q.Set("limit", strconv.Itoa(limit))
+	if prefix != "" {
+		q.Set("prefix", prefix)
+	}
+	if sortFrom != "" {
+		q.Set("sortKeyFrom", sortFrom)
+	}
+	if sortTo != "" {
+		q.Set("sortKeyTo", sortTo)
+	}
+	return fmt.Sprintf("%s/api/v1/tables/%s/query?%s", baseURL, url.PathEscape(table), q.Encode())
+}
+
+func parseQueryLimit(raw any) int {
+	limit := defaultQueryLimit
+	switch v := raw.(type) {
+	case float64:
+		if int(v) > 0 {
+			limit = int(v)
+		}
+	case int:
+		if v > 0 {
+			limit = v
+		}
+	case int64:
+		if int(v) > 0 {
+			limit = int(v)
+		}
+	case json.Number:
+		if n, err := v.Int64(); err == nil && n > 0 {
+			limit = int(n)
+		}
+	}
+	if limit > maxQueryLimit {
+		limit = maxQueryLimit
+	}
+	return limit
+}
+
 func scopeForTool(name string) string {
 	switch name {
-	case "kv_exists", "kv_read":
+	case "kv_list_tables", "kv_query", "kv_exists", "kv_read":
 		return "read"
 	case "kv_create":
 		return "write"
@@ -445,9 +602,13 @@ func jsonToolResult(v any) callToolResult {
 	}
 }
 
-func errorToolResult(msg string) callToolResult {
+func errorToolResultWithTrace(msg, traceID string) callToolResult {
+	b, _ := json.Marshal(map[string]any{
+		"error":    msg,
+		"trace_id": traceID,
+	})
 	return callToolResult{
-		Content: []toolContent{{Type: "text", Text: msg}},
+		Content: []toolContent{{Type: "text", Text: string(b)}},
 		IsError: true,
 	}
 }

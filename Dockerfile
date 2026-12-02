@@ -9,6 +9,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/coordinator ./cmd
     CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/shard ./cmd/shard && \
     CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/ops-agent ./cmd/ops-agent && \
     CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/mcp-server ./cmd/mcp-server && \
+    CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/analyst-agent ./cmd/analyst-agent && \
     CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/autoscaler ./cmd/autoscaler
 
 FROM alpine:3.20
