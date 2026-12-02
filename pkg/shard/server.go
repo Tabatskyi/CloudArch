@@ -523,7 +523,9 @@ func (server *Server) StartGRPC() error {
 		return fmt.Errorf("failed to listen on gRPC %s: %w", server.cfg.GRPCListenAddr, err)
 	}
 	server.grpcListener = lis
-	server.cfg.GRPCAdvertiseAddr = lis.Addr().String()
+	if server.cfg.GRPCAdvertiseAddr == "" || strings.HasSuffix(server.cfg.GRPCAdvertiseAddr, ":0") {
+		server.cfg.GRPCAdvertiseAddr = lis.Addr().String()
+	}
 
 	server.grpcServer = grpc.NewServer(
 		grpc.ChainUnaryInterceptor(
