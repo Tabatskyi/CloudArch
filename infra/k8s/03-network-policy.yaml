@@ -1,0 +1,32 @@
+# Mirrors AWS Private Subnet + Security Group isolation (infra/compute/security_groups.tf):
+# Only Coordinator, Ops Agent, Prometheus, and peer Shard pods may reach Shard pods on 8081/9091.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: shard-private-isolation
+  namespace: cloudarch-kv
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/tier: private
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: coordinator
+        - podSelector:
+            matchLabels:
+              app: ops-agent
+        - podSelector:
+            matchLabels:
+              app: prometheus
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/tier: private
+      ports:
+        - protocol: TCP
+          port: 8081
+        - protocol: TCP
+          port: 9091

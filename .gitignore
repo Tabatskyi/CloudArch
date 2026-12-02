@@ -30,3 +30,6 @@ override.tf.json
 .terraformrc
 terraform.rc
 *.plan
+
+# Compiled local binaries
+bin/

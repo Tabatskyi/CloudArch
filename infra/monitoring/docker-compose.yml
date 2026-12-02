@@ -1,6 +1,6 @@
 services:
   prometheus:
-    image: prom/prometheus:v2.54.1
+    image: prom/prometheus:v3.16.0
     container_name: cloudarch-prometheus
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -14,7 +14,7 @@ services:
       - "--web.enable-lifecycle"
 
   alertmanager:
-    image: prom/alertmanager:v0.27.0
+    image: prom/alertmanager:v0.35.1
     container_name: cloudarch-alertmanager
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -24,7 +24,7 @@ services:
       - "9093:9093"
 
   grafana:
-    image: grafana/grafana:11.2.2
+    image: grafana/grafana-enterprise:13.3
     container_name: cloudarch-grafana
     environment:
       - GF_SECURITY_ADMIN_USER=admin
